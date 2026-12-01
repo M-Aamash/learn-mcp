@@ -1,0 +1,13 @@
+name = "learn-mcp-step-04"
+main = "src/index.ts"
+compatibility_date = "2026-11-29"
+workers_dev = true
+
+[[kv_namespaces]]
+binding = "NOTES"
+id = "68a9de5353194f848356f1a78f9d0783"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "learn-mcp-step-04-auth"
+database_id = "c1d6669c-dabc-4a08-a010-b6f42e4157ee"
