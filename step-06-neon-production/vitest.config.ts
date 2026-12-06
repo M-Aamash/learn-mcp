@@ -1,0 +1,42 @@
+import { cloudflareTest } from "@cloudflare/vitest-plugin";
+import { defineConfig } from "vitest/config";
+import { readFileSync } from "node:fs";
+
+function devVar(name: string): string | undefined {
+  try {
+    const content = readFileSync(".dev.vars", "utf8");
+    for (const line of content.split(/\r?\n/)) {
+      const m = line.match(new RegExp(`^\\s*${name}\\s*=\\s*"?([^"]*)"?\\s*$`));
+      if (m) return m[1];
+    }
+  } catch {}
+  return undefined;
+}
+
+const localHyperdrive =
+  process.env.CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE ||
+  devVar("CONNECTOR_DATABASE_URL") ||
+  devVar("DATABASE_URL");
+if (localHyperdrive) {
+  process.env.CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE = localHyperdrive;
+}
+
+const bindings: Record<string, string> = {};
+for (const key of ["BETTER_AUTH_SECRET", "BETTER_AUTH_URL", "DATABASE_URL", "CONNECTOR_DATABASE_URL", "MIGRATE_SECRET"]) {
+  const v = devVar(key);
+  if (v) bindings[key] = v;
+}
+
+export default defineConfig({
+  plugins: [
+    cloudflareTest({
+      wrangler: { configPath: "./wrangler.toml" },
+      miniflare: { bindings },
+    }),
+  ],
+  resolve: {
+    alias: {
+      pg: "@neondatabase/serverless",
+    },
+  },
+});

@@ -1,0 +1,33 @@
+﻿name = "learn-mcp-step-11"
+main = "src/index.ts"
+compatibility_date = "2026-12-03"
+workers_dev = true
+
+# D1 stores auth data only (Better Auth). Business data lives in Neon via Hyperdrive.
+# Step 11 resources provisioned 2026-12-05 (no secrets/migrations/deploy).
+[[d1_databases]]
+binding = "DB"
+database_name = "learn-mcp-step-11-auth"
+database_id = "7090910c-0bd0-48b4-aaea-2d3400af3aa2"
+
+# Hyperdrive blocked by Cloudflare account 10-config limit (see NOTES). Step 11 uses direct Neon
+# connection strings via secrets (DATABASE_URL/CONNECTOR_DATABASE_URL/ENTERPRISE_*), supported by
+# @neondatabase/serverless over fetch/WebSocket. No other step Hyperdrive reused/modified.
+
+[[kv_namespaces]]
+binding = "CACHE"
+id = "2367b0496e4d429f938e3f2133551760"
+
+[[durable_objects.bindings]]
+name = "USER_STATE"
+class_name = "UserState"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["UserState"]
+
+[ai]
+binding = "AI"
+
+[vars]
+RETRIEVAL_THRESHOLD = "0.5"

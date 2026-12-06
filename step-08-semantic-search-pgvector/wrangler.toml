@@ -1,0 +1,31 @@
+﻿name = "learn-mcp-step-08"
+main = "src/index.ts"
+compatibility_date = "2026-12-02"
+workers_dev = true
+
+# D1 stores auth data only (Better Auth). Business data lives in Neon via Hyperdrive.
+[[d1_databases]]
+binding = "DB"
+database_name = "learn-mcp-step-08-auth"
+database_id = "2cd5fb6f-fd8e-45ff-9644-5a740b62b606"
+
+[[hyperdrive]]
+binding = "HYPERDRIVE"
+id = "ed67a4eaef8f4d49a691e18cc44d7987"
+
+# Enterprise dedicated tier (Step 07).
+[[hyperdrive]]
+binding = "HYPERDRIVE_ENTERPRISE"
+id = "fd4d982fc7c7417381a1bd0fe38456f7"
+
+[[kv_namespaces]]
+binding = "CACHE"
+id = "44e223b2008c4bf496e85eaf3553fced"
+
+
+[ai]
+binding = "AI"
+
+
+[vars]
+RETRIEVAL_THRESHOLD = "0.5"

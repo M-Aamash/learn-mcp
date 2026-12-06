@@ -1,0 +1,7 @@
+BETTER_AUTH_SECRET="replace-with-a-long-random-secret"
+BETTER_AUTH_URL="http://localhost:8787"
+# Owner/direct connection for migrations (runs as owner role).
+DATABASE_URL="postgresql://OWNER_USER:PASSWORD@HOST/neondb?sslmode=require"
+# Connector/least-privilege connection for local dev (Worker uses Hyperdrive in prod).
+CONNECTOR_DATABASE_URL="postgresql://CONNECTOR_USER:PASSWORD@HOST/neondb?sslmode=require"
+MIGRATE_SECRET="replace-with-a-migrate-secret"

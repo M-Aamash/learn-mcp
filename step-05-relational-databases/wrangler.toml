@@ -1,0 +1,10 @@
+name = "learn-mcp-step-05"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# D1 stores auth data only (Better Auth). Business data lives in Neon.
+[[d1_databases]]
+binding = "DB"
+database_name = "learn-mcp-step-05-auth"
+database_id = "ad58deec-4672-4b03-ad2d-5dadd5b4968c"

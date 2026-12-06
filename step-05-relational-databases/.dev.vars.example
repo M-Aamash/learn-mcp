@@ -1,0 +1,4 @@
+BETTER_AUTH_SECRET="replace-with-a-long-random-secret"
+BETTER_AUTH_URL="http://localhost:8787"
+DATABASE_URL="postgresql://USER:PASSWORD@HOST/neondb?sslmode=require"
+MIGRATE_SECRET="replace-with-a-migrate-secret"

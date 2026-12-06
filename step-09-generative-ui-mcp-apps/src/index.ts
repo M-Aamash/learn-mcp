@@ -1,0 +1,1547 @@
+﻿import * as zodV4 from "zod/v4";
+void zodV4;
+import { McpServer } from "@modelcontextprotocol/server";
+import { createMcpHandler } from "agents/mcp/server";
+import { registerAppResource, registerAppTool, RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server";
+import { env } from "cloudflare:workers";
+import { Pool } from "pg";
+import type { PoolClient } from "pg";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { z } from "zod";
+import { auth, mcpResource, runMigrations } from "./auth";
+import { requireMcpAuth } from "@better-auth/mcp";
+import { tenantKey, tenantObjectName, tenantEnvelope, type TenantContext, type TenantEnvelope, type TenantTier } from "./tenant";
+import { embedText, embeddingToVectorLiteral, EMBEDDING_DIMENSIONS } from "./embed";
+import { WIDGET_HTML } from "./widgets/generated";
+
+type HyperdriveBinding = { connectionString: string };
+type AiBinding = { run: (model: string, input: unknown) => Promise<unknown> };
+type AppEnv = {
+  DB: D1Database;
+  CACHE?: KVNamespace;
+  AI?: AiBinding;
+  HYPERDRIVE?: HyperdriveBinding;
+  HYPERDRIVE_ENTERPRISE?: HyperdriveBinding;
+  DATABASE_URL?: string;
+  CONNECTOR_DATABASE_URL?: string;
+  ENTERPRISE_DATABASE_URL?: string;
+  ENTERPRISE_CONNECTOR_DATABASE_URL?: string;
+  BETTER_AUTH_SECRET: string;
+  BETTER_AUTH_URL?: string;
+  MIGRATE_SECRET?: string;
+  EMBEDDING_MODE?: string;
+  EMBEDDER?: string;
+  [key: string]: unknown;
+};
+
+function appEnv(): AppEnv {
+  return env as unknown as AppEnv;
+}
+
+type Tenant = TenantContext;
+type TenantRecord = { org_id: string; tier: TenantTier; database_binding: string | null };
+
+const tenantAls = new AsyncLocalStorage<{ token?: string; requestId: string; request: Request }>();
+
+function requestId(): string {
+  return tenantAls.getStore()?.requestId ?? crypto.randomUUID();
+}
+
+function tokenClaims(token?: string): { sub?: string; orgId?: string } {
+  if (!token) return {};
+  const parts = token.split(".");
+  if (parts.length !== 3) return {};
+  try {
+    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
+    return JSON.parse(atob(padded)) as { sub?: string; orgId?: string };
+  } catch {
+    return {};
+  }
+}
+
+async function ensureTenantsTable(): Promise<void> {
+  const db = appEnv().DB;
+  await db.prepare(
+    `CREATE TABLE IF NOT EXISTS tenants (
+      org_id TEXT PRIMARY KEY,
+      tier TEXT NOT NULL DEFAULT 'shared' CHECK (tier IN ('shared','enterprise')),
+      database_binding TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )`
+  ).run();
+}
+
+async function getTenantRecord(orgId: string): Promise<TenantRecord> {
+  await ensureTenantsTable();
+  const row = await appEnv()
+    .DB.prepare("SELECT org_id, tier, database_binding FROM tenants WHERE org_id = ?")
+    .bind(orgId)
+    .first<TenantRecord>();
+  if (row) return row;
+  // Default: shared tier
+  return { org_id: orgId, tier: "shared", database_binding: null };
+}
+
+function resolveConnectionString(record: TenantRecord): string {
+  const e = appEnv();
+  if (record.tier === "enterprise") {
+    const bindingName = record.database_binding;
+    if (bindingName) {
+      const bound = e[bindingName] as HyperdriveBinding | string | undefined;
+      if (typeof bound === "string" && bound) return bound;
+      if (bound && typeof bound === "object" && "connectionString" in bound && bound.connectionString) {
+        return bound.connectionString;
+      }
+    }
+    const enterprise = e.ENTERPRISE_CONNECTOR_DATABASE_URL || e.ENTERPRISE_DATABASE_URL;
+    if (enterprise) return enterprise;
+    throw new Error(`Enterprise tenant ${record.org_id} has no dedicated database configured; refusing shared fallback.`);
+  }
+  const shared = e.CONNECTOR_DATABASE_URL || e.HYPERDRIVE?.connectionString || e.DATABASE_URL;
+  if (!shared) throw new Error("Shared database connection is not configured");
+  return shared;
+}
+
+function getPoolForTenant(record: TenantRecord): Pool {
+  const connectionString = resolveConnectionString(record);
+  return new Pool({ connectionString, max: 5 });
+}
+
+async function tenantFrom(extra: unknown): Promise<
+  | { ok: true; tenant: Tenant }
+  | { ok: false; message: string; forbidden?: boolean }
+> {
+  const authInfo = (extra as { authInfo?: { token?: string } })?.authInfo;
+  const token = authInfo?.token ?? tenantAls.getStore()?.token;
+  const claims = tokenClaims(token);
+  const userId = claims.sub;
+  let orgId = claims.orgId;
+  if (!userId) {
+    return {
+      ok: false,
+      message:
+        "Sign in is required before using this tool. Connect the server again and complete sign-in.",
+    };
+  }
+  if (!orgId) {
+    const user = await appEnv()
+      .DB.prepare("SELECT activeOrganizationId FROM user WHERE id = ?")
+      .bind(userId)
+      .first<{ activeOrganizationId: string | null }>();
+    orgId = user?.activeOrganizationId ?? undefined;
+    if (!orgId) {
+      const member = await appEnv()
+        .DB.prepare(
+          "SELECT organizationId FROM member WHERE userId = ? ORDER BY createdAt ASC LIMIT 1",
+        )
+        .bind(userId)
+        .first<{ organizationId: string }>();
+      orgId = member?.organizationId;
+    }
+  }
+  if (!orgId) {
+    return {
+      ok: false,
+      message:
+        "Sign in is required before using this tool. Connect the server again and complete sign-in.",
+    };
+  }
+  // Always re-check membership and current role from DB on every request.
+  const member = await appEnv()
+    .DB.prepare("SELECT role FROM member WHERE userId = ? AND organizationId = ?")
+    .bind(userId, orgId)
+    .first<{ role: string }>();
+  if (!member) {
+    return {
+      ok: false,
+      forbidden: true,
+      message: "You are not a member of this company, so this call is refused.",
+    };
+  }
+  const record = await getTenantRecord(orgId);
+  return { ok: true, tenant: { userId, orgId, role: member.role, tier: record.tier } };
+}
+
+function authErrorResult(message: string, forbidden = false) {
+  return {
+    content: [{ type: "text" as const, text: message }],
+    structuredContent: { error: message },
+    isError: true,
+    ...(forbidden ? {} : {}),
+  };
+}
+
+function safeError(message: string, _err?: unknown) {
+  return {
+    content: [{ type: "text" as const, text: message }],
+    structuredContent: { error: message },
+    isError: true,
+  };
+}
+
+const NOT_FOUND = "The requested record was not found.";
+
+// All DB access goes through forTenant: resolve tier/router, open transaction, set tenant, run, commit.
+// set_config(..., true) is local to the transaction, so pooled connections never leak tenant.
+async function forTenant<T>(
+  tenant: Tenant,
+  fn: (client: PoolClient) => Promise<T>,
+): Promise<T> {
+  const record = await getTenantRecord(tenant.orgId);
+  if (record.tier !== tenant.tier) {
+    // Use current record tier for routing; keep tenant context authoritative for identity.
+  }
+  const pool = getPoolForTenant(record);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenant.orgId]);
+    const result = await fn(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (err) {
+    try {
+      await client.query("ROLLBACK");
+    } catch {
+      // ignore rollback failure
+    }
+    throw err;
+  } finally {
+    client.release();
+    try {
+      await pool.end();
+    } catch {
+      // ignore pool end failure
+    }
+  }
+}
+
+async function withTenant<T>(
+  extra: unknown,
+  fn: (tenant: Tenant) => Promise<T>,
+  opts?: { admin?: boolean },
+): Promise<T | ReturnType<typeof authErrorResult>> {
+  const t = await tenantFrom(extra);
+  if (!t.ok) return authErrorResult(t.message, t.forbidden);
+  if (opts?.admin && t.tenant.role !== "admin" && t.tenant.role !== "owner") {
+    return authErrorResult("This action requires an admin role in the current company.", true);
+  }
+  return fn(t.tenant);
+}
+
+const NAMED_QUERIES = {
+  monthly_revenue: {
+    description: "Total revenue (quantity * unit_price) by month.",
+    sql: `
+      SELECT to_char(date_trunc('month', o.order_date), 'YYYY-MM') AS month,
+             SUM(oi.quantity * oi.unit_price)::numeric(12,2) AS revenue
+      FROM orders o
+      JOIN order_items oi ON oi.org_id = o.org_id AND oi.order_id = o.order_id
+      WHERE o.org_id = $1
+      GROUP BY 1
+      ORDER BY 1
+    `,
+  },
+  top_products: {
+    description: "Products ranked by total revenue.",
+    sql: `
+      SELECT p.name AS product_name,
+             SUM(oi.quantity * oi.unit_price)::numeric(12,2) AS revenue,
+             SUM(oi.quantity)::bigint AS units_sold
+      FROM order_items oi
+      JOIN products p ON p.org_id = oi.org_id AND p.product_id = oi.product_id
+      WHERE oi.org_id = $1
+      GROUP BY p.name
+      ORDER BY revenue DESC
+    `,
+  },
+  best_customers: {
+    description: "Customers ranked by total spend.",
+    sql: `
+      SELECT c.name AS customer_name,
+             SUM(oi.quantity * oi.unit_price)::numeric(12,2) AS total_spend,
+             COUNT(DISTINCT o.order_id)::bigint AS order_count
+      FROM orders o
+      JOIN customers c ON c.org_id = o.org_id AND c.customer_id = o.customer_id
+      JOIN order_items oi ON oi.org_id = o.org_id AND oi.order_id = o.order_id
+      WHERE o.org_id = $1
+      GROUP BY c.name
+      ORDER BY total_spend DESC
+    `,
+  },
+  orders_by_city: {
+    description: "Order count and revenue by customer city.",
+    sql: `
+      SELECT c.city,
+             COUNT(DISTINCT o.order_id)::bigint AS order_count,
+             SUM(oi.quantity * oi.unit_price)::numeric(12,2) AS revenue
+      FROM orders o
+      JOIN customers c ON c.org_id = o.org_id AND c.customer_id = o.customer_id
+      JOIN order_items oi ON oi.org_id = o.org_id AND oi.order_id = o.order_id
+      WHERE o.org_id = $1
+      GROUP BY c.city
+      ORDER BY revenue DESC
+    `,
+  },
+  category_revenue: {
+    description: "Revenue by product category.",
+    sql: `
+      SELECT cat.name AS category_name,
+             SUM(oi.quantity * oi.unit_price)::numeric(12,2) AS revenue
+      FROM order_items oi
+      JOIN products p ON p.org_id = oi.org_id AND p.product_id = oi.product_id
+      JOIN categories cat ON cat.org_id = p.org_id AND cat.category_id = p.category_id
+      WHERE oi.org_id = $1
+      GROUP BY cat.name
+      ORDER BY revenue DESC
+    `,
+  },
+  recent_orders: {
+    description: "Most recent 10 orders with customer and total.",
+    sql: `
+      SELECT o.order_id,
+             o.order_date::text AS order_date,
+             c.name AS customer_name,
+             SUM(oi.quantity * oi.unit_price)::numeric(12,2) AS order_total
+      FROM orders o
+      JOIN customers c ON c.org_id = o.org_id AND c.customer_id = o.customer_id
+      JOIN order_items oi ON oi.org_id = o.org_id AND oi.order_id = o.order_id
+      WHERE o.org_id = $1
+      GROUP BY o.order_id, o.order_date, c.name
+      ORDER BY o.order_date DESC, o.order_id DESC
+      LIMIT 10
+    `,
+  },
+  average_order_value: {
+    description: "Average order value across all orders.",
+    sql: `
+      SELECT AVG(order_total)::numeric(12,2) AS average_order_value
+      FROM (
+        SELECT o.order_id, SUM(oi.quantity * oi.unit_price) AS order_total
+        FROM orders o
+        JOIN order_items oi ON oi.org_id = o.org_id AND oi.order_id = o.order_id
+        WHERE o.org_id = $1
+        GROUP BY o.order_id
+      ) t
+    `,
+  },
+  product_catalog: {
+    description: "Product catalog with category and current catalog price.",
+    sql: `
+      SELECT p.product_id, p.name AS product_name, cat.name AS category_name,
+             p.catalog_price::numeric(10,2) AS catalog_price
+      FROM products p
+      JOIN categories cat ON cat.org_id = p.org_id AND cat.category_id = p.category_id
+      WHERE p.org_id = $1
+      ORDER BY cat.name, p.name
+    `,
+  },
+  customer_order_counts: {
+    description: "How many orders each customer placed.",
+    sql: `
+      SELECT c.name AS customer_name, COUNT(o.order_id)::bigint AS order_count
+      FROM customers c
+      LEFT JOIN orders o ON o.org_id = c.org_id AND o.customer_id = c.customer_id
+      WHERE c.org_id = $1
+      GROUP BY c.name
+      ORDER BY order_count DESC, c.name
+    `,
+  },
+  units_sold_by_product: {
+    description: "Total units sold per product.",
+    sql: `
+      SELECT p.name AS product_name, SUM(oi.quantity)::bigint AS units_sold
+      FROM order_items oi
+      JOIN products p ON p.org_id = oi.org_id AND p.product_id = oi.product_id
+      WHERE oi.org_id = $1
+      GROUP BY p.name
+      ORDER BY units_sold DESC
+    `,
+  },
+} as const;
+
+type QueryName = keyof typeof NAMED_QUERIES;
+const queryNames = Object.keys(NAMED_QUERIES) as [QueryName, ...QueryName[]];
+
+const COMPARE_QUERIES = {
+  customer_city: {
+    description:
+      "Show a customer's city. The flat table can repeat a customer with conflicting cities; the normalized table stores the city once per customer.",
+    flatSql: `
+      SELECT customer_name, customer_email, customer_city, COUNT(*)::bigint AS row_count
+      FROM staging.flat_sales
+      WHERE org_id = $1
+      GROUP BY customer_name, customer_email, customer_city
+      ORDER BY customer_name, customer_city
+    `,
+    normalizedSql: `
+      SELECT name AS customer_name, email AS customer_email, city AS customer_city
+      FROM customers
+      WHERE org_id = $1
+      ORDER BY name
+    `,
+  },
+  product_category: {
+    description:
+      "Show a product's category. The flat table repeats category on every line; the normalized table stores it once per product.",
+    flatSql: `
+      SELECT product_name, category_name, COUNT(*)::bigint AS row_count
+      FROM staging.flat_sales
+      WHERE org_id = $1
+      GROUP BY product_name, category_name
+      ORDER BY product_name, category_name
+    `,
+    normalizedSql: `
+      SELECT p.name AS product_name, cat.name AS category_name
+      FROM products p
+      JOIN categories cat ON cat.org_id = p.org_id AND cat.category_id = p.category_id
+      WHERE p.org_id = $1
+      ORDER BY p.name
+    `,
+  },
+  monthly_revenue: {
+    description:
+      "Monthly revenue. Both designs can compute it, but the flat table risks double-counting or inconsistency if facts diverge.",
+    flatSql: `
+      SELECT to_char(date_trunc('month', order_date), 'YYYY-MM') AS month,
+             SUM(quantity * unit_price)::numeric(12,2) AS revenue
+      FROM staging.flat_sales
+      WHERE org_id = $1
+      GROUP BY 1
+      ORDER BY 1
+    `,
+    normalizedSql: `
+      SELECT to_char(date_trunc('month', o.order_date), 'YYYY-MM') AS month,
+             SUM(oi.quantity * oi.unit_price)::numeric(12,2) AS revenue
+      FROM orders o
+      JOIN order_items oi ON oi.org_id = o.org_id AND oi.order_id = o.order_id
+      WHERE o.org_id = $1
+      GROUP BY 1
+      ORDER BY 1
+    `,
+  },
+} as const;
+
+type CompareName = keyof typeof COMPARE_QUERIES;
+const compareNames = Object.keys(COMPARE_QUERIES) as [CompareName, ...CompareName[]];
+
+function encodeCursor(value: string): string {
+  return btoa(value).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+function decodeCursor(cursor: string): string | null {
+  try {
+    const padded = cursor.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((cursor.length + 3) % 4);
+    return atob(padded);
+  } catch {
+    return null;
+  }
+}
+
+const WIDGET_RESOURCES = [
+  {
+    name: "OrdersTable",
+    uri: "ui://widgets/orders-table.html",
+    htmlKey: "orders-table",
+    description: "Interactive orders table for the signed-in company's recent orders.",
+  },
+  {
+    name: "SalesChart",
+    uri: "ui://widgets/sales-chart.html",
+    htmlKey: "sales-chart",
+    description: "Interactive sales summary chart for the signed-in company's sales data.",
+  },
+  {
+    name: "OrderForm",
+    uri: "ui://widgets/order-form.html",
+    htmlKey: "order-form",
+    description: "Interactive order entry form that creates orders through the authorized create_order tool.",
+  },
+] as const;
+
+function registerWidgetResources(server: McpServer): void {
+  for (const widget of WIDGET_RESOURCES) {
+    registerAppResource(
+      server,
+      widget.name,
+      widget.uri,
+      { description: widget.description },
+      async () => ({
+        contents: [
+          {
+            uri: widget.uri,
+            mimeType: RESOURCE_MIME_TYPE,
+            text: WIDGET_HTML[widget.htmlKey] ?? "<!doctype html><html><body><p>Widget unavailable.</p></body></html>",
+          },
+        ],
+      }),
+    );
+  }
+}
+
+function createServer(): McpServer {
+  const server = new McpServer({
+    name: "learn-mcp-step-09",
+    version: "1.0.0",
+  });
+  registerWidgetResources(server);
+
+  server.registerTool(
+    "greet",
+    {
+      description: "Return a friendly greeting for the named person.",
+      inputSchema: z.object({
+        name: z.string().min(1).describe("The name of the person to greet"),
+      }),
+    },
+    async ({ name }) => ({
+      content: [{ type: "text" as const, text: `Hello, ${name}!` }],
+    }),
+  );
+
+  server.registerTool(
+    "get_time",
+    {
+      description:
+        "Return the current date and time, optionally in an IANA timezone.",
+      inputSchema: z.object({
+        timezone: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("IANA timezone, for example Asia/Karachi"),
+      }),
+    },
+    async ({ timezone }) => {
+      try {
+        const time = new Intl.DateTimeFormat("en-GB", {
+          timeZone: timezone ?? "UTC",
+          dateStyle: "full",
+          timeStyle: "long",
+        }).format(new Date());
+        const where = timezone ? ` in ${timezone}` : " in UTC";
+        return {
+          content: [
+            { type: "text" as const, text: `Current time${where}: ${time}` },
+          ],
+        };
+      } catch {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `Invalid timezone "${timezone}". Use an IANA timezone like "UTC", "Asia/Karachi", or "America/New_York".`,
+            },
+          ],
+          isError: true,
+        };
+      }
+    },
+  );
+
+  server.registerTool(
+    "describe_schema",
+    {
+      description:
+        "Read-only: describe the normalized sales database schema for the signed-in user's company, including tables, columns, primary keys, and foreign keys. Use when the user asks how the database is designed or what tables/columns exist.",
+      inputSchema: z.object({}),
+      annotations: {
+        title: "Describe schema",
+        readOnlyHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (_args, extra) => {
+      const tenant = await tenantFrom(extra);
+      if (!tenant.ok) return authErrorResult(tenant.message, tenant.forbidden);
+      try {
+        const { tables, columns, constraints } = await forTenant(tenant.tenant, async (client) => {
+          const tables = await client.query(
+            `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY table_name`,
+          );
+          const columns = await client.query(
+            `SELECT table_name, column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema = 'public' ORDER BY table_name, ordinal_position`,
+          );
+          const constraints = await client.query(
+            `SELECT tc.table_name, tc.constraint_type, tc.constraint_name, kcu.column_name,
+                    ccu.table_name AS foreign_table_name, ccu.column_name AS foreign_column_name
+             FROM information_schema.table_constraints tc
+             LEFT JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+             LEFT JOIN information_schema.constraint_column_usage ccu ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema
+             WHERE tc.table_schema = 'public'
+             ORDER BY tc.table_name, tc.constraint_type, tc.constraint_name`,
+          );
+          return { tables: tables.rows, columns: columns.rows, constraints: constraints.rows };
+        });
+        const summary = (tables as Array<{ table_name: string }>).map((t) => t.table_name).join(", ");
+        return {
+          content: [{ type: "text" as const, text: `Public tables: ${summary || "(none)"}. See structured content for columns and keys.` }],
+          structuredContent: { orgId: tenant.tenant.orgId, tables, columns, constraints },
+        };
+      } catch (err) {
+        return safeError("Unable to describe the schema right now.", err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "answer_business_question",
+    {
+      description:
+        "Read-only: answer one of a fixed set of business questions using safe, parameterized SQL scoped to the signed-in user's company. Never accepts SQL from the model. Use for revenue, top products, best customers, and similar sales questions.",
+      inputSchema: z.object({
+        question: z.enum(queryNames).describe("Which named business question to answer"),
+      }),
+      annotations: {
+        title: "Answer a business question",
+        readOnlyHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ question }, extra) => {
+      const tenant = await tenantFrom(extra);
+      if (!tenant.ok) return authErrorResult(tenant.message, tenant.forbidden);
+      const entry = NAMED_QUERIES[question];
+      try {
+        const rows = await forTenant(tenant.tenant, async (client) => {
+          const r = await client.query(entry.sql, [tenant.tenant.orgId]);
+          return r.rows;
+        });
+        return {
+          content: [{ type: "text" as const, text: `${entry.description}\nRows: ${rows.length}` }],
+          structuredContent: { orgId: tenant.tenant.orgId, question, description: entry.description, rows },
+        };
+      } catch (err) {
+        return safeError("Unable to answer the business question right now.", err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "compare_designs",
+    {
+      description:
+        "Read-only: run the same named question against the flat staging.flat_sales table and the normalized 3NF tables, scoped to the signed-in user's company. Use to show anomalies and why normalization matters. Never accepts SQL from the model.",
+      inputSchema: z.object({
+        question: z.enum(compareNames).describe("Which comparison to run"),
+      }),
+      annotations: {
+        title: "Compare flat vs normalized design",
+        readOnlyHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ question }, extra) => {
+      const tenant = await tenantFrom(extra);
+      if (!tenant.ok) return authErrorResult(tenant.message, tenant.forbidden);
+      const entry = COMPARE_QUERIES[question];
+      try {
+        const { flatRows, normalizedRows } = await forTenant(tenant.tenant, async (client) => {
+          const [flat, norm] = await Promise.all([
+            client.query(entry.flatSql, [tenant.tenant.orgId]),
+            client.query(entry.normalizedSql, [tenant.tenant.orgId]),
+          ]);
+          return { flatRows: flat.rows, normalizedRows: norm.rows };
+        });
+        return {
+          content: [{ type: "text" as const, text: `${entry.description}\nFlat rows: ${flatRows.length}, normalized rows: ${normalizedRows.length}.` }],
+          structuredContent: { orgId: tenant.tenant.orgId, question, description: entry.description, flat: flatRows, normalized: normalizedRows },
+        };
+      } catch (err) {
+        return safeError("Unable to compare designs right now.", err);
+      }
+    },
+  );
+
+  registerAppTool(
+    server,
+    "list_orders",
+    {
+      description:
+        "Read-only: list recent or filtered orders for the signed-in user's company. Use this when the user asks to see, show, browse, or review orders in a table. Renders an interactive OrdersTable widget in MCP Apps hosts.",
+      inputSchema: z.object({
+        from_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Inclusive start date YYYY-MM-DD"),
+        to_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Inclusive end date YYYY-MM-DD"),
+        customer_id: z.string().min(1).optional().describe("Filter by customer_id"),
+        product_id: z.string().min(1).optional().describe("Filter by product_id in order items"),
+        limit: z.number().int().min(1).max(50).default(10).describe("Page size (max 50)"),
+        cursor: z.string().optional().describe("Opaque cursor from previous response"),
+      }),
+      annotations: {
+        title: "List orders",
+        readOnlyHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      _meta: {
+        ui: { resourceUri: "ui://widgets/orders-table.html" },
+      },
+    },
+    async ({ from_date, to_date, customer_id, product_id, limit, cursor }, extra) => {
+      const tenant = await tenantFrom(extra);
+      if (!tenant.ok) return authErrorResult(tenant.message, tenant.forbidden);
+      let afterDate: string | null = null;
+      let afterId: string | null = null;
+      if (cursor) {
+        const decoded = decodeCursor(cursor);
+        if (!decoded || !decoded.includes("|")) return safeError("Invalid cursor.");
+        [afterDate, afterId] = decoded.split("|");
+      }
+      try {
+        const result = await forTenant(tenant.tenant, async (client) => {
+          const params: unknown[] = [tenant.tenant.orgId];
+          const where: string[] = ["o.org_id = $1"];
+          if (from_date) { params.push(from_date); where.push(`o.order_date >= $${params.length}::date`); }
+          if (to_date) { params.push(to_date); where.push(`o.order_date <= $${params.length}::date`); }
+          if (customer_id) { params.push(customer_id); where.push(`o.customer_id = $${params.length}`); }
+          if (product_id) {
+            params.push(product_id);
+            where.push(`EXISTS (SELECT 1 FROM order_items oi2 WHERE oi2.org_id = o.org_id AND oi2.order_id = o.order_id AND oi2.product_id = $${params.length})`);
+          }
+          if (afterDate && afterId) {
+            params.push(afterDate, afterId);
+            const d = `$${params.length - 1}::date`;
+            const i = `$${params.length}`;
+            where.push(`(o.order_date, o.order_id) < (${d}, ${i})`);
+          }
+          params.push(limit + 1);
+          const lim = `$${params.length}`;
+          const sql = `
+            SELECT o.order_id, o.order_date::text AS order_date, o.customer_id, c.name AS customer_name,
+                   COUNT(oi.product_id)::int AS line_count,
+                   SUM(oi.quantity * oi.unit_price)::numeric(12,2) AS order_total
+            FROM orders o
+            JOIN customers c ON c.org_id = o.org_id AND c.customer_id = o.customer_id
+            JOIN order_items oi ON oi.org_id = o.org_id AND oi.order_id = o.order_id
+            WHERE ${where.join(" AND ")}
+            GROUP BY o.order_id, o.order_date, o.customer_id, c.name
+            ORDER BY o.order_date DESC, o.order_id DESC
+            LIMIT ${lim}
+          `;
+          const r = await client.query(sql, params);
+          return r.rows as Array<Record<string, unknown>>;
+        });
+        const hasMore = result.length > limit;
+        const rows = hasMore ? result.slice(0, limit) : result;
+        const last = rows[rows.length - 1];
+        const nextCursor = hasMore && last ? encodeCursor(`${last.order_date}|${last.order_id}`) : null;
+        return {
+          content: [{ type: "text" as const, text: `Returned ${rows.length} order(s)${hasMore ? " (more available)" : ""}.` }],
+          structuredContent: { orgId: tenant.tenant.orgId, orders: rows, nextCursor, hasMore },
+        };
+      } catch (err) {
+        return safeError("Unable to list orders right now.", err);
+      }
+    },
+  );
+
+  registerAppTool(
+    server,
+    "get_sales_summary",
+    {
+      description:
+        "Read-only: summarize sales performance for the signed-in user's company by month, product, or customer. Use this when the user asks for sales performance, trends, revenue charts, or a visual summary. Renders an interactive SalesChart widget in MCP Apps hosts.",
+      inputSchema: z.object({
+        group_by: z.enum(["month", "product", "customer"]).describe("Aggregation dimension"),
+        from_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Inclusive start date YYYY-MM-DD"),
+        to_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Inclusive end date YYYY-MM-DD"),
+        limit: z.number().int().min(1).max(50).default(12).describe("Max rows (max 50)"),
+      }),
+      annotations: {
+        title: "Get sales summary",
+        readOnlyHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      _meta: {
+        ui: { resourceUri: "ui://widgets/sales-chart.html" },
+      },
+    },
+    async ({ group_by, from_date, to_date, limit }, extra) => {
+      const tenant = await tenantFrom(extra);
+      if (!tenant.ok) return authErrorResult(tenant.message, tenant.forbidden);
+      try {
+        const rows = await forTenant(tenant.tenant, async (client) => {
+          const params: unknown[] = [tenant.tenant.orgId];
+          const where: string[] = ["o.org_id = $1"];
+          if (from_date) { params.push(from_date); where.push(`o.order_date >= $${params.length}::date`); }
+          if (to_date) { params.push(to_date); where.push(`o.order_date <= $${params.length}::date`); }
+          params.push(limit);
+          const lim = `$${params.length}`;
+          let sql = "";
+          if (group_by === "month") {
+            sql = `SELECT to_char(date_trunc('month', o.order_date), 'YYYY-MM') AS month,
+                          COUNT(DISTINCT o.order_id)::bigint AS order_count,
+                          SUM(oi.quantity * oi.unit_price)::numeric(12,2) AS revenue
+                   FROM orders o JOIN order_items oi ON oi.org_id=o.org_id AND oi.order_id=o.order_id
+                   WHERE ${where.join(" AND ")}
+                   GROUP BY 1 ORDER BY 1 DESC LIMIT ${lim}`;
+          } else if (group_by === "product") {
+            sql = `SELECT p.product_id, p.name AS product_name,
+                          SUM(oi.quantity)::bigint AS units_sold,
+                          SUM(oi.quantity * oi.unit_price)::numeric(12,2) AS revenue
+                   FROM orders o
+                   JOIN order_items oi ON oi.org_id=o.org_id AND oi.order_id=o.order_id
+                   JOIN products p ON p.org_id=oi.org_id AND p.product_id=oi.product_id
+                   WHERE ${where.join(" AND ")}
+                   GROUP BY p.product_id, p.name ORDER BY revenue DESC LIMIT ${lim}`;
+          } else {
+            sql = `SELECT c.customer_id, c.name AS customer_name,
+                          COUNT(DISTINCT o.order_id)::bigint AS order_count,
+                          SUM(oi.quantity * oi.unit_price)::numeric(12,2) AS revenue
+                   FROM orders o
+                   JOIN customers c ON c.org_id=o.org_id AND c.customer_id=o.customer_id
+                   JOIN order_items oi ON oi.org_id=o.org_id AND oi.order_id=o.order_id
+                   WHERE ${where.join(" AND ")}
+                   GROUP BY c.customer_id, c.name ORDER BY revenue DESC LIMIT ${lim}`;
+          }
+          const r = await client.query(sql, params);
+          return r.rows;
+        });
+        return {
+          content: [{ type: "text" as const, text: `Sales summary by ${group_by}: ${rows.length} row(s).` }],
+          structuredContent: { orgId: tenant.tenant.orgId, group_by, from_date: from_date ?? null, to_date: to_date ?? null, rows },
+        };
+      } catch (err) {
+        return safeError("Unable to compute sales summary right now.", err);
+      }
+    },
+  );
+
+  registerAppTool(
+    server,
+    "open_order_form",
+    {
+      description:
+        "Open an interactive order form for the signed-in user's company. Use this when the user wants to create a new order, place an order, or enter order details. Renders an OrderForm widget that submits through the authorized create_order tool.",
+      inputSchema: z.object({}),
+      annotations: {
+        title: "Open order form",
+        readOnlyHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      _meta: {
+        ui: { resourceUri: "ui://widgets/order-form.html" },
+      },
+    },
+    async (_args, extra) => {
+      const tenant = await tenantFrom(extra);
+      if (!tenant.ok) return authErrorResult(tenant.message, tenant.forbidden);
+      return {
+        content: [{ type: "text" as const, text: "Order form ready. Enter order details in the form to create an order for your company." }],
+        structuredContent: { orgId: tenant.tenant.orgId, ready: true },
+      };
+    },
+  );
+
+  server.registerTool(
+    "create_order",
+    {
+      description:
+        "Create a new order for the signed-in user's company. Validates input, checks customer and products exist in the company, copies current catalog prices into unit_price, and inserts order + order_items in one transaction. Can be called by MCP Apps widgets through host messaging.",
+      inputSchema: z.object({
+        order_id: z.string().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/).describe("Unique order ID within the company"),
+        customer_id: z.string().min(1).describe("Existing customer_id in the company"),
+        order_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).describe("Order date YYYY-MM-DD"),
+        items: z.array(z.object({
+          product_id: z.string().min(1).describe("Existing product_id"),
+          quantity: z.number().int().min(1).max(10000).describe("Quantity (> 0)"),
+        })).min(1).max(50).describe("Order line items"),
+      }),
+      annotations: {
+        title: "Create order",
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async ({ order_id, customer_id, order_date, items }, extra) => {
+      const tenant = await tenantFrom(extra);
+      if (!tenant.ok) return authErrorResult(tenant.message, tenant.forbidden);
+      // basic validation
+      const ids = items.map((i) => i.product_id);
+      if (new Set(ids).size !== ids.length) {
+        return safeError("Validation failed: duplicate product_id in items.");
+      }
+      try {
+        const result = await forTenant(tenant.tenant, async (client) => {
+          // Validate customer exists in tenant
+          const cust = await client.query(
+            `SELECT customer_id FROM customers WHERE org_id = $1 AND customer_id = $2`,
+            [tenant.tenant.orgId, customer_id],
+          );
+          if (cust.rows.length === 0) return { error: NOT_FOUND };
+
+          // Check order doesn't already exist
+          const existing = await client.query(
+            `SELECT order_id FROM orders WHERE org_id = $1 AND order_id = $2`,
+            [tenant.tenant.orgId, order_id],
+          );
+          if (existing.rows.length > 0) return { error: "Validation failed: order_id already exists." };
+
+          // Validate products and fetch current catalog prices
+          const prod = await client.query(
+            `SELECT product_id, catalog_price::numeric(10,2) AS catalog_price FROM products WHERE org_id = $1 AND product_id = ANY($2::text[])`,
+            [tenant.tenant.orgId, ids],
+          );
+          const priceMap = new Map(prod.rows.map((r: any) => [r.product_id, r.catalog_price]));
+          for (const pid of ids) {
+            if (!priceMap.has(pid)) return { error: NOT_FOUND };
+          }
+
+          await client.query(
+            `INSERT INTO orders (org_id, order_id, customer_id, order_date) VALUES ($1, $2, $3, $4::date)`,
+            [tenant.tenant.orgId, order_id, customer_id, order_date],
+          );
+          for (const item of items) {
+            const unitPrice = priceMap.get(item.product_id);
+            await client.query(
+              `INSERT INTO order_items (org_id, order_id, product_id, quantity, unit_price) VALUES ($1, $2, $3, $4, $5)`,
+              [tenant.tenant.orgId, order_id, item.product_id, item.quantity, unitPrice],
+            );
+          }
+          return { ok: true, order_id, item_count: items.length };
+        });
+        if ("error" in result) return safeError(String(result.error));
+        return {
+          content: [{ type: "text" as const, text: `Order ${order_id} created with ${result.item_count} item(s).` }],
+          structuredContent: { orgId: tenant.tenant.orgId, ...result },
+        };
+      } catch (err) {
+        // Do not leak row data or internal details
+        return safeError("Unable to create the order. Check the order ID, customer, products, and date, then try again.");
+      }
+    },
+  );
+
+  server.registerTool(
+    "list_my_companies",
+    {
+      description:
+        "List companies the authenticated user belongs to. To work in another company, reconnect the MCP server and choose that company during sign-in; this tool never changes the company identity of an existing token.",
+      inputSchema: z.object({}),
+      annotations: { title: "List my companies", readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    async (_args, extra) => {
+      return withTenant(extra, async (tenant) => {
+        try {
+          const rows = await appEnv().DB.prepare(
+            `SELECT m.organizationId as orgId, m.role, o.name, o.slug
+             FROM member m JOIN organization o ON o.id = m.organizationId
+             WHERE m.userId = ? ORDER BY o.createdAt ASC`
+          ).bind(tenant.userId).all<{ orgId: string; role: string; name: string; slug: string }>();
+          const companies = (rows.results ?? []).map((r) => ({
+            ...r,
+            isCurrent: r.orgId === tenant.orgId,
+          }));
+          return {
+            content: [{ type: "text" as const, text: `You belong to ${companies.length} company(ies). Current token company: ${tenant.orgId}. Reconnect to switch companies.` }],
+            structuredContent: { userId: tenant.userId, currentOrgId: tenant.orgId, companies },
+          };
+        } catch {
+          return safeError("Unable to list companies right now.");
+        }
+      });
+    },
+  );
+
+  server.registerTool(
+    "get_company_settings",
+    {
+      description: "Read-only: return the current company's settings (currency, fiscal year start, sales threshold) and tier.",
+      inputSchema: z.object({}),
+      annotations: { title: "Get company settings", readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    async (_args, extra) => {
+      return withTenant(extra, async (tenant) => {
+        try {
+          const cacheKey = tenantKey(tenant, "settings");
+          const cached = await appEnv().CACHE?.get(cacheKey, "json") as Record<string, unknown> | null;
+          if (cached) {
+            return {
+              content: [{ type: "text" as const, text: `Company settings (cached) for ${tenant.orgId}.` }],
+              structuredContent: { orgId: tenant.orgId, tier: tenant.tier, ...cached, cached: true },
+            };
+          }
+          const row = await forTenant(tenant, async (client) => {
+            const r = await client.query(
+              `SELECT currency, fiscal_year_start, sales_threshold::text AS sales_threshold, updated_at::text AS updated_at
+               FROM company_settings WHERE org_id = $1`,
+              [tenant.orgId],
+            );
+            return r.rows[0] as Record<string, unknown> | undefined;
+          });
+          const settings = row ?? { currency: "USD", fiscal_year_start: 1, sales_threshold: "0", updated_at: null };
+          await appEnv().CACHE?.put(cacheKey, JSON.stringify(settings), { expirationTtl: 300 });
+          return {
+            content: [{ type: "text" as const, text: `Company settings for ${tenant.orgId}.` }],
+            structuredContent: { orgId: tenant.orgId, tier: tenant.tier, ...settings, cached: false },
+          };
+        } catch {
+          return safeError("Unable to load company settings right now.");
+        }
+      });
+    },
+  );
+
+  server.registerTool(
+    "update_company_settings",
+    {
+      description: "Admin only: update the current company's settings. Stores settings in Neon (RLS) and invalidates the KV cache.",
+      inputSchema: z.object({
+        currency: z.string().min(3).max(3).regex(/^[A-Z]{3}$/).optional().describe("ISO 4217 currency code, e.g. USD"),
+        fiscal_year_start: z.number().int().min(1).max(12).optional().describe("Month 1-12"),
+        sales_threshold: z.number().min(0).max(1_000_000_000).optional().describe("Sales threshold amount"),
+      }),
+      annotations: { title: "Update company settings", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ currency, fiscal_year_start, sales_threshold }, extra) => {
+      return withTenant(extra, async (tenant) => {
+        if (tenant.role !== "admin" && tenant.role !== "owner") {
+          return authErrorResult("This action requires an admin role in the current company.", true);
+        }
+        if (currency === undefined && fiscal_year_start === undefined && sales_threshold === undefined) {
+          return safeError("Provide at least one setting to update.");
+        }
+        try {
+          const updated = await forTenant(tenant, async (client) => {
+            await client.query(
+              `INSERT INTO company_settings (org_id, currency, fiscal_year_start, sales_threshold, updated_at)
+               VALUES ($1, COALESCE($2,'USD'), COALESCE($3,1), COALESCE($4,0), now())
+               ON CONFLICT (org_id) DO UPDATE SET
+                 currency = COALESCE($2, company_settings.currency),
+                 fiscal_year_start = COALESCE($3, company_settings.fiscal_year_start),
+                 sales_threshold = COALESCE($4, company_settings.sales_threshold),
+                 updated_at = now()`,
+              [tenant.orgId, currency ?? null, fiscal_year_start ?? null, sales_threshold ?? null],
+            );
+            const r = await client.query(
+              `SELECT currency, fiscal_year_start, sales_threshold::text AS sales_threshold, updated_at::text AS updated_at
+               FROM company_settings WHERE org_id = $1`,
+              [tenant.orgId],
+            );
+            return r.rows[0] as Record<string, unknown>;
+          });
+          await appEnv().CACHE?.delete(tenantKey(tenant, "settings"));
+          return {
+            content: [{ type: "text" as const, text: `Company settings updated for ${tenant.orgId}.` }],
+            structuredContent: { orgId: tenant.orgId, tier: tenant.tier, ...updated, cacheInvalidated: true },
+          };
+        } catch {
+          return safeError("Unable to update company settings right now.");
+        }
+      });
+    },
+  );
+
+  server.registerTool(
+    "invite_member",
+    {
+      description: "Admin only: invite a member to the current company using Better Auth's organization plugin.",
+      inputSchema: z.object({
+        email: z.string().email().describe("Email address to invite"),
+        role: z.enum(["member", "admin"]).default("member").describe("Role for the invited member"),
+      }),
+      annotations: { title: "Invite member", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ email, role }, extra) => {
+      return withTenant(extra, async (tenant) => {
+        if (tenant.role !== "admin" && tenant.role !== "owner") {
+          return authErrorResult("This action requires an admin role in the current company.", true);
+        }
+        try {
+          const req = tenantAls.getStore()?.request;
+          let invitation: unknown = null;
+          try {
+            const res = await (auth.api as any).createInvitation({
+              body: { email, role, organizationId: tenant.orgId },
+              headers: req?.headers,
+            });
+            invitation = res;
+          } catch {
+            // Fallback: insert invitation row directly (Better Auth schema)
+            const id = crypto.randomUUID();
+            const now = new Date().toISOString();
+            const expiresAt = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
+            await appEnv().DB.prepare(
+              `INSERT INTO invitation (id, organizationId, email, role, status, expiresAt, inviterId, createdAt)
+               VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)`
+            ).bind(id, tenant.orgId, email, role, expiresAt, tenant.userId, now).run();
+            invitation = { id, email, role, organizationId: tenant.orgId, status: "pending" };
+          }
+          return {
+            content: [{ type: "text" as const, text: `Invitation created for ${email} as ${role} in company ${tenant.orgId}.` }],
+            structuredContent: { orgId: tenant.orgId, email, role, invitation },
+          };
+        } catch {
+          return safeError("Unable to invite member right now.");
+        }
+      });
+    },
+  );
+
+  server.registerTool(
+    "remove_member",
+    {
+      description: "Admin only: remove a member from the current company. Removed members lose access on their next request.",
+      inputSchema: z.object({
+        memberIdOrEmail: z.string().min(1).describe("Member ID or email to remove from the current company"),
+      }),
+      annotations: { title: "Remove member", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ memberIdOrEmail }, extra) => {
+      return withTenant(extra, async (tenant) => {
+        if (tenant.role !== "admin" && tenant.role !== "owner") {
+          return authErrorResult("This action requires an admin role in the current company.", true);
+        }
+        try {
+          // Resolve member in current org only
+          let memberRow = await appEnv().DB.prepare(
+            `SELECT m.id, m.userId, m.role, u.email FROM member m JOIN user u ON u.id = m.userId
+             WHERE m.organizationId = ? AND (m.id = ? OR lower(u.email) = lower(?)) LIMIT 1`
+          ).bind(tenant.orgId, memberIdOrEmail, memberIdOrEmail).first<{ id: string; userId: string; role: string; email: string }>();
+          if (!memberRow) {
+            return authErrorResult("Member not found in this company.", true);
+          }
+          if (memberRow.userId === tenant.userId) {
+            return safeError("You cannot remove yourself with this tool.");
+          }
+          await appEnv().DB.prepare("DELETE FROM member WHERE id = ? AND organizationId = ?")
+            .bind(memberRow.id, tenant.orgId).run();
+          // If user's active org is this org, clear it so next request can't use it
+          await appEnv().DB.prepare("UPDATE user SET activeOrganizationId = NULL WHERE id = ? AND activeOrganizationId = ?")
+            .bind(memberRow.userId, tenant.orgId).run();
+          return {
+            content: [{ type: "text" as const, text: `Removed ${memberRow.email} from company ${tenant.orgId}. Access is revoked on their next request.` }],
+            structuredContent: { orgId: tenant.orgId, removedUserId: memberRow.userId, removedEmail: memberRow.email },
+          };
+        } catch {
+          return safeError("Unable to remove member right now.");
+        }
+      });
+    },
+  );
+
+  function splitIntoRulePassages(text: string): Array<{ line: number; content: string }> {
+    const lines = text.replace(/\r\n/g, "\n").split("\n");
+    const passages: Array<{ line: number; content: string }> = [];
+    let current: { line: number; parts: string[] } | null = null;
+    const flush = () => {
+      if (!current) return;
+      const content = current.parts.join(" ").replace(/\s+/g, " ").trim();
+      if (content) passages.push({ line: current.line, content });
+      current = null;
+    };
+    for (let i = 0; i < lines.length; i++) {
+      const raw = lines[i];
+      const trimmed = raw.trim();
+      if (!trimmed) { flush(); continue; }
+      const lineNo = i + 1;
+      const isNumbered = /^(\d+[\.)]|[-*])\s+/.test(trimmed);
+      if (isNumbered) {
+        flush();
+        current = { line: lineNo, parts: [trimmed] };
+      } else if (current) {
+        current.parts.push(trimmed);
+      } else {
+        // Non-numbered text becomes its own passage
+        current = { line: lineNo, parts: [trimmed] };
+      }
+    }
+    flush();
+    return passages;
+  }
+
+  server.registerTool(
+    "search_sales_policy",
+    {
+      description:
+        "Read-only: semantic search over the signed-in company's sales policy passages. Returns up to 3 nearest passages with document name, line number, content, and similarity. If nothing meets the threshold, returns abstained:true and a clear message telling you the company policies do not cover the question. Always cite retrieved document and line when using results.",
+      inputSchema: z.object({
+        question: z.string().min(1).max(500).describe("Natural language policy question"),
+      }),
+      annotations: { title: "Search sales policy", readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ question }, extra) => {
+      return withTenant(extra, async (tenant) => {
+        try {
+          const queryEmbedding = await embedText(question, appEnv() as any);
+          const vec = embeddingToVectorLiteral(queryEmbedding);
+          const threshold = Number((appEnv() as any).RETRIEVAL_THRESHOLD ?? 0.5);
+          const rows = await forTenant(tenant, async (client) => {
+            const r = await client.query(
+              `SELECT p.document_id, d.title, p.line, p.content,
+                      1 - (p.embedding <=> $2::vector) AS similarity
+               FROM policy_passages p
+               JOIN policy_documents d ON d.org_id = p.org_id AND d.document_id = p.document_id
+               WHERE p.org_id = $1
+               ORDER BY p.embedding <=> $2::vector
+               LIMIT 3`,
+              [tenant.orgId, vec],
+            );
+            return r.rows as Array<any>;
+          });
+          const matches = rows
+            .map((r) => ({
+              document: r.title || r.document_id,
+              document_id: r.document_id,
+              line: Number(r.line),
+              content: r.content,
+              similarity: Number(r.similarity),
+            }))
+            .filter((r) => r.similarity >= threshold);
+          if (matches.length === 0) {
+            return {
+              content: [{ type: "text" as const, text: "abstained: true. The company policies do not cover this question. Say so clearly and do not guess." }],
+              structuredContent: { orgId: tenant.orgId, abstained: true, message: "The company policies do not cover this question.", question, threshold, matches: [] },
+            };
+          }
+          return {
+            content: [{ type: "text" as const, text: `Found ${matches.length} relevant policy passage(s). Cite document and line when answering.` }],
+            structuredContent: { orgId: tenant.orgId, abstained: false, question, threshold, matches },
+          };
+        } catch (err) {
+          return safeError("Unable to search sales policy right now.");
+        }
+      });
+    },
+  );
+
+  server.registerTool(
+    "find_products",
+    {
+      description:
+        "Read-only: semantic search over the signed-in company's product descriptions. Returns relevant products with similarity. Cite product name/id when using results.",
+      inputSchema: z.object({
+        query: z.string().min(1).max(500).describe("Natural language product search query"),
+        limit: z.number().int().min(1).max(10).default(5).describe("Max results"),
+      }),
+      annotations: { title: "Find products", readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ query, limit }, extra) => {
+      return withTenant(extra, async (tenant) => {
+        try {
+          const queryEmbedding = await embedText(query, appEnv() as any);
+          const vec = embeddingToVectorLiteral(queryEmbedding);
+          const rows = await forTenant(tenant, async (client) => {
+            const r = await client.query(
+              `SELECT p.product_id, p.name, p.description, cat.name AS category_name,
+                      p.catalog_price::numeric(10,2) AS catalog_price,
+                      1 - (p.description_embedding <=> $2::vector) AS similarity
+               FROM products p
+               JOIN categories cat ON cat.org_id = p.org_id AND cat.category_id = p.category_id
+               WHERE p.org_id = $1 AND p.description_embedding IS NOT NULL
+               ORDER BY p.description_embedding <=> $2::vector
+               LIMIT $3`,
+              [tenant.orgId, vec, limit],
+            );
+            return r.rows as Array<any>;
+          });
+          const products = rows.map((r) => ({
+            product_id: r.product_id,
+            name: r.name,
+            description: r.description,
+            category: r.category_name,
+            catalog_price: r.catalog_price,
+            similarity: Number(r.similarity),
+          }));
+          return {
+            content: [{ type: "text" as const, text: `Found ${products.length} product(s) by meaning.` }],
+            structuredContent: { orgId: tenant.orgId, query, products },
+          };
+        } catch {
+          return safeError("Unable to search products right now.");
+        }
+      });
+    },
+  );
+
+  server.registerTool(
+    "add_policy_document",
+    {
+      description:
+        "Admin only: add or replace a sales policy document for the current company. Splits into one passage per numbered rule, embeds through Workers AI, and stores in Neon. Replaces previous version of the same document in one transaction.",
+      inputSchema: z.object({
+        document_id: z.string().min(1).max(100).regex(/^[A-Za-z0-9_-]+$/).describe("Stable document identifier"),
+        title: z.string().min(1).max(200).describe("Document title"),
+        content: z.string().min(1).max(50000).describe("Policy document text with numbered rules"),
+      }),
+      annotations: { title: "Add policy document", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ document_id, title, content }, extra) => {
+      return withTenant(extra, async (tenant) => {
+        if (tenant.role !== "admin" && tenant.role !== "owner") {
+          return authErrorResult("This action requires an admin role in the current company.", true);
+        }
+        if (content.length > 50000) return safeError("Document is too large. Please split it into smaller documents.");
+        const passages = splitIntoRulePassages(content);
+        if (passages.length === 0) return safeError("No passages found. Provide numbered rules or non-empty lines.");
+        if (passages.length > 200) return safeError("Document has too many passages (max 200). Split into smaller documents.");
+        try {
+          const embedded: Array<{ line: number; content: string; embedding: number[] }> = [];
+          for (const p of passages) {
+            const emb = await embedText(p.content, appEnv() as any);
+            embedded.push({ ...p, embedding: emb });
+          }
+          await forTenant(tenant, async (client) => {
+            await client.query(
+              `INSERT INTO policy_documents (org_id, document_id, title, updated_at)
+               VALUES ($1,$2,$3,now())
+               ON CONFLICT (org_id, document_id) DO UPDATE SET title=EXCLUDED.title, updated_at=now()`,
+              [tenant.orgId, document_id, title],
+            );
+            await client.query(`DELETE FROM policy_passages WHERE org_id=$1 AND document_id=$2`, [tenant.orgId, document_id]);
+            for (const p of embedded) {
+              await client.query(
+                `INSERT INTO policy_passages (org_id, document_id, line, content, embedding)
+                 VALUES ($1,$2,$3,$4,$5::vector)`,
+                [tenant.orgId, document_id, p.line, p.content, embeddingToVectorLiteral(p.embedding)],
+              );
+            }
+          });
+          return {
+            content: [{ type: "text" as const, text: `Stored policy document "${title}" with ${embedded.length} passage(s) for company ${tenant.orgId}.` }],
+            structuredContent: { orgId: tenant.orgId, document_id, title, passageCount: embedded.length },
+          };
+        } catch {
+          return safeError("Unable to add policy document right now.");
+        }
+      });
+    },
+  );
+
+  return server;
+}
+
+const handler = createMcpHandler(createServer);
+
+const protectedMcp = requireMcpAuth(
+  auth,
+  async (request, claims) => {
+    const token =
+      request.headers.get("Authorization")?.replace(/^Bearer\s+/i, "") ?? "";
+    const rid = request.headers.get("x-request-id")?.trim() || crypto.randomUUID();
+    return tenantAls.run({ token, requestId: rid, request }, () =>
+      handler.fetch(request, {
+        authInfo: {
+          token,
+          clientId: String(claims?.azp ?? claims?.client_id ?? "unknown"),
+          scopes: String(claims?.scope ?? "")
+            .split(/\s+/)
+            .filter(Boolean),
+          expiresAt: typeof claims?.exp === "number" ? claims.exp : undefined,
+        },
+      }),
+    );
+  },
+  { resource: mcpResource, requiredScopes: ["mcp:read"] },
+);
+
+function htmlPage(title: string, body: string): Response {
+  return new Response(
+    `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head><body>${body}</body></html>`,
+    { headers: { "content-type": "text/html; charset=utf-8" } },
+  );
+}
+
+function signInPage(): Response {
+  return htmlPage(
+    "Sign in",
+    `<h1>Stockroom Sales</h1>
+   <div id="tabs">
+     <button id="tab-signin" class="active">Sign in</button>
+     <button id="tab-signup">Create account</button>
+   </div>
+   <form id="signin">
+     <label>Email <input name="email" type="email" required></label><br>
+     <label>Password <input name="password" type="password" required></label><br>
+     <button type="submit">Sign in</button>
+   </form>
+   <form id="signup" style="display:none">
+     <label>Name <input name="name" type="text" required></label><br>
+     <label>Email <input name="email" type="email" required></label><br>
+     <label>Password <input name="password" type="password" required minlength="8"></label><br>
+     <button type="submit">Create account</button>
+   </form>
+   <p id="status"></p>
+   <script type="module">
+     import { createAuthClient } from "https://esm.sh/better-auth@1.7.29/client";
+     const client = createAuthClient();
+     const params = new URLSearchParams(location.search);
+     const callbackURL = params.has("response_type")
+       ? "/api/auth/oauth2/authorize" + location.search
+       : (params.get("callbackURL") || "/");
+     const signinForm = document.getElementById("signin");
+     const signupForm = document.getElementById("signup");
+     const status = document.getElementById("status");
+     document.getElementById("tab-signin").addEventListener("click", () => {
+       signinForm.style.display = "block";
+       signupForm.style.display = "none";
+       status.textContent = "";
+     });
+     document.getElementById("tab-signup").addEventListener("click", () => {
+       signinForm.style.display = "none";
+       signupForm.style.display = "block";
+       status.textContent = "";
+     });
+     signinForm.addEventListener("submit", async (event) => {
+       event.preventDefault();
+       const form = event.currentTarget;
+       const result = await client.signIn.email({
+         email: form.email.value,
+         password: form.password.value,
+         callbackURL,
+       });
+       if (result.error) {
+         status.textContent = result.error.message;
+       } else {
+         window.location.href = callbackURL;
+       }
+     });
+     signupForm.addEventListener("submit", async (event) => {
+       event.preventDefault();
+       const form = event.currentTarget;
+       const result = await client.signUp.email({
+         name: form.name.value,
+         email: form.email.value,
+         password: form.password.value,
+         callbackURL,
+       });
+       if (result.error) {
+         status.textContent = result.error.message;
+       } else {
+         window.location.href = callbackURL;
+       }
+     });
+   </script>`,
+  );
+}
+
+function consentPage(): Response {
+  return htmlPage(
+    "Consent",
+    `<h1>Authorize this MCP client</h1>
+   <p>This client is asking to access your Stockroom sales data.</p>
+   <button id="approve">Approve</button>
+   <button id="deny">Deny</button>
+   <p id="status"></p>
+   <script type="module">
+     import { createAuthClient } from "https://esm.sh/better-auth@1.7.29/client";
+     import { oauthProviderClient } from "https://esm.sh/@better-auth/oauth-provider@1.7.29/client";
+     const client = createAuthClient({ plugins: [oauthProviderClient()] });
+     async function finish(accept) {
+       const result = await client.oauth2.consent({ accept });
+       if (result.error) {
+         document.getElementById("status").textContent = result.error.message;
+         return;
+       }
+       const target = result.data?.url ?? result.data?.redirectTo;
+       if (target) {
+         location.href = target;
+       } else {
+         document.getElementById("status").textContent = "Consent could not be completed. Please try again.";
+       }
+     }
+     document.getElementById("approve").addEventListener("click", () => finish(true));
+     document.getElementById("deny").addEventListener("click", () => finish(false));
+   </script>`,
+  );
+}
+
+export default {
+  async fetch(request: Request) {
+    const rawUrl = new URL(request.url);
+    // Some MCP clients send a trailing dot (e.g. /mcp.). Normalize for routing.
+    const normalizedPath = rawUrl.pathname.replace(/\.+$/, "") || "/";
+    const url = normalizedPath !== rawUrl.pathname
+      ? new URL(normalizedPath + rawUrl.search, rawUrl.origin)
+      : rawUrl;
+    const normalizedRequest = normalizedPath !== rawUrl.pathname
+      ? new Request(url.toString(), request)
+      : request;
+
+    if (url.pathname === "/migrate") {
+      const secret = appEnv().MIGRATE_SECRET || appEnv().BETTER_AUTH_SECRET;
+      if (request.headers.get("Authorization") !== `Bearer ${secret}`) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      const result = await runMigrations();
+      await ensureTenantsTable();
+      return Response.json({ ok: true, ...result });
+    }
+
+    if (url.pathname === "/sign-in") return signInPage();
+    if (url.pathname === "/consent") return consentPage();
+    if (url.pathname === "/favicon.ico") return new Response(null, { status: 204 });
+    if (url.pathname === "/") {
+      return new Response("Stockroom Sales MCP server. Connect via /mcp", {
+        status: 200,
+        headers: { "content-type": "text/plain" },
+      });
+    }
+    const withDefaultResource = async (req: Request): Promise<Request> => {
+      const u = new URL(req.url);
+      const isAuthorize = u.pathname === "/api/auth/oauth2/authorize";
+      const isToken = u.pathname === "/api/auth/oauth2/token";
+      if (isAuthorize && !u.searchParams.has("resource")) {
+        u.searchParams.set("resource", mcpResource);
+        return new Request(u.toString(), req);
+      }
+      if (isToken && req.method === "POST") {
+        const ct = req.headers.get("content-type") || "";
+        if (ct.includes("application/x-www-form-urlencoded")) {
+          const body = await req.text();
+          const params = new URLSearchParams(body);
+          if (!params.has("resource")) {
+            params.set("resource", mcpResource);
+            return new Request(req.url, { method: req.method, headers: req.headers, body: params.toString() });
+          }
+          return new Request(req.url, { method: req.method, headers: req.headers, body });
+        }
+      }
+      return req;
+    };
+
+    const authRequest = await withDefaultResource(normalizedRequest);
+
+    // Claude and other MCP clients probe root OAuth endpoints. Better Auth serves
+    // them under /api/auth (issuer path). Alias common root paths for compatibility.
+    const rootOAuthAliases: Record<string, string> = {
+      "/.well-known/oauth-authorization-server": "/api/auth/.well-known/openid-configuration",
+      "/.well-known/openid-configuration": "/api/auth/.well-known/openid-configuration",
+      "/register": "/api/auth/oauth2/register",
+      "/oauth2/register": "/api/auth/oauth2/register",
+      "/token": "/api/auth/oauth2/token",
+      "/oauth2/token": "/api/auth/oauth2/token",
+      "/userinfo": "/api/auth/oauth2/userinfo",
+      "/oauth2/userinfo": "/api/auth/oauth2/userinfo",
+      "/revoke": "/api/auth/oauth2/revoke",
+      "/oauth2/revoke": "/api/auth/oauth2/revoke",
+      "/introspect": "/api/auth/oauth2/introspect",
+      "/oauth2/introspect": "/api/auth/oauth2/introspect",
+    };
+    const aliasTarget = rootOAuthAliases[url.pathname];
+    if (aliasTarget) {
+      const rewritten = new URL(authRequest.url);
+      rewritten.pathname = aliasTarget;
+      return auth.handler(await withDefaultResource(new Request(rewritten.toString(), authRequest)));
+    }
+
+    if (url.pathname === "/.well-known" || url.pathname.startsWith("/.well-known/")) {
+      return auth.handler(authRequest);
+    }
+
+    if (url.pathname === "/api/auth" || url.pathname.startsWith("/api/auth/")) {
+      return auth.handler(authRequest);
+    }
+
+    return protectedMcp(normalizedRequest);
+  },
+} satisfies ExportedHandler<Env>;
+
+

@@ -1,0 +1,45 @@
+﻿name = "learn-mcp-step-12"
+main = "src/index.ts"
+compatibility_date = "2026-12-03"
+workers_dev = true
+
+# D1 stores auth data only (Better Auth). Business data lives in Neon.
+# Step 12 resources are provisioned separately; IDs are Step 12's own (never Step 11's).
+[[d1_databases]]
+binding = "DB"
+database_name = "learn-mcp-step-12-auth"
+database_id = "REPLACE_WITH_STEP_12_D1_ID"
+
+# Direct Neon connection via secrets (@neondatabase/serverless). Hyperdrive is at the
+# account limit; Step 11/12 do not reuse another step's Hyperdrive.
+
+[[kv_namespaces]]
+binding = "CACHE"
+id = "REPLACE_WITH_STEP_12_KV_ID"
+
+[[durable_objects.bindings]]
+name = "USER_STATE"
+class_name = "UserState"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["UserState"]
+
+# Step 12: background bulk imports. The tool is the producer, this Worker is also
+# the consumer. Failed messages are retried, then moved to the dead-letter queue.
+[[queues.producers]]
+binding = "ORDER_IMPORTS"
+queue = "order-imports"
+
+[[queues.consumers]]
+queue = "order-imports"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 3
+dead_letter_queue = "order-imports-dlq"
+
+[ai]
+binding = "AI"
+
+[vars]
+RETRIEVAL_THRESHOLD = "0.5"
