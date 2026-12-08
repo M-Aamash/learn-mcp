@@ -1,0 +1,74 @@
+[
+  {
+    "company": "A",
+    "question": "What discount can a new customer get?",
+    "expectedDocument": "Company A Sales Policies",
+    "expectedLine": 1
+  },
+  {
+    "company": "A",
+    "question": "What discount is available for returning customers with large orders?",
+    "expectedDocument": "Company A Sales Policies",
+    "expectedLine": 2
+  },
+  {
+    "company": "A",
+    "question": "Can I return an unopened item for a refund?",
+    "expectedDocument": "Company A Sales Policies",
+    "expectedLine": 3
+  },
+  {
+    "company": "A",
+    "question": "What happens if I return an opened defective product?",
+    "expectedDocument": "Company A Sales Policies",
+    "expectedLine": 4
+  },
+  {
+    "company": "A",
+    "question": "What are the standard credit terms for approved accounts?",
+    "expectedDocument": "Company A Sales Policies",
+    "expectedLine": 5
+  },
+  {
+    "company": "A",
+    "question": "Do you offer same-day drone delivery to islands?",
+    "expectedDocument": "Company A Sales Policies",
+    "expectedLine": "abstain"
+  },
+  {
+    "company": "B",
+    "question": "How much discount can a first-time customer receive?",
+    "expectedDocument": "Company B Sales Policies",
+    "expectedLine": 1
+  },
+  {
+    "company": "B",
+    "question": "What discount do returning customers get on big orders?",
+    "expectedDocument": "Company B Sales Policies",
+    "expectedLine": 2
+  },
+  {
+    "company": "B",
+    "question": "How long do I have to return an unopened item?",
+    "expectedDocument": "Company B Sales Policies",
+    "expectedLine": 3
+  },
+  {
+    "company": "B",
+    "question": "Can opened items be returned?",
+    "expectedDocument": "Company B Sales Policies",
+    "expectedLine": 4
+  },
+  {
+    "company": "B",
+    "question": "When are late payment service fees charged?",
+    "expectedDocument": "Company B Sales Policies",
+    "expectedLine": 6
+  },
+  {
+    "company": "B",
+    "question": "Can I pay with cryptocurrency or gold bars?",
+    "expectedDocument": "Company B Sales Policies",
+    "expectedLine": "abstain"
+  }
+]
