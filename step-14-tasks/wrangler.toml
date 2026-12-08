@@ -1,0 +1,47 @@
+﻿name = "learn-mcp-step-14"
+main = "src/index.ts"
+compatibility_date = "2026-12-03"
+workers_dev = true
+
+
+# Direct Neon connection via secrets (@neondatabase/serverless). Hyperdrive is at the
+# account limit; no other step's Hyperdrive is reused.
+
+[[kv_namespaces]]
+binding = "CACHE"
+id = "663145396615437dbc14f790b774ef73"
+
+[[durable_objects.bindings]]
+name = "USER_STATE"
+class_name = "UserState"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["UserState"]
+
+# Step 13: durable year-end report jobs. The Workflow is defined in the same Worker
+# that serves /mcp, and the tools start and inspect its instances.
+[[workflows]]
+name = "learn-mcp-step-14-sales-report"
+binding = "SALES_REPORT_WORKFLOW"
+class_name = "SalesReportWorkflow"
+
+# Step 12's queue feature is inherited. These queues are Step 13's own.
+[[queues.producers]]
+binding = "ORDER_IMPORTS"
+queue = "order-imports-14"
+
+[[queues.consumers]]
+queue = "order-imports-14"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 3
+dead_letter_queue = "order-imports-14-dlq"
+
+[ai]
+binding = "AI"
+
+[vars]
+RETRIEVAL_THRESHOLD = "0.5"
+
+
