@@ -1,12 +1,12 @@
 ﻿# Step 18 â€” Deploying and Testing: Notes
 
-**Live `/mcp` URLs:** dev `https://learn-mcp-step-18.aamashkhan118.workers.dev/mcp` · staging `https://learn-mcp-step-18-staging.aamashkhan118.workers.dev/mcp`
+**Live `/mcp` URLs:** production `https://learn-mcp-step-18-production.aamashkhan118.workers.dev/mcp` · staging `https://learn-mcp-step-18-staging.aamashkhan118.workers.dev/mcp` · dev `https://learn-mcp-step-18.aamashkhan118.workers.dev/mcp`
 
 ## Status
 - Implementation of environments, CI/CD, test plan and release checklist: in progress.
 - Automated tests: full suite run in this session (result in the final report).
 - Deployment: **dev and staging deployed and verified**; production remains gated behind manual approval (no custom domain yet).
-- Deployed versions: dev `a14cf693-7cbd-4b7a-af59-f24a2b77ad73`, staging `686ba5f2-14b5-4898-a53d-5cc2ab9a6ff0`.
+- Deployed versions: production `8e553897-1150-4c22-9ea8-bc5774f26871`, staging `686ba5f2-14b5-4898-a53d-5cc2ab9a6ff0`, dev `a14cf693-7cbd-4b7a-af59-f24a2b77ad73`.
 - Live staging check: OAuth OK, 29 tools, `list_orders` returned data; root/OAuth discovery 200, unauth `/mcp` 401 on both.
 - Full suite: **20 files, 232/232 tests PASS**.
 
@@ -38,5 +38,6 @@ They are stored with `wrangler secret put --env <env>` and never committed; `.de
 - Production deploy: manual approval by design.
 - **Eval gate: SKIPPED** - `ANTHROPIC_API_KEY` is unavailable and paid evaluation usage is not approved ($0 budget). The CI eval step is conditional and does not run.
 - Claude/ChatGPT cross-client pass and screenshots.
+
 
 
