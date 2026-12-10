@@ -1,0 +1,1 @@
+This folder contains the built output assets for the worker "learn-mcp-step-18-staging" generated at 2026-12-10T09:37:17.515Z.

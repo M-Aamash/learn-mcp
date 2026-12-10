@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  step-17:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: step-17-testing-and-observability
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: step-17-testing-and-observability/package-lock.json
+      - name: Install
+        run: npm ci
+      - name: Build and typecheck
+        run: npm run build
+      # The suite runs the real Worker and needs the Step 17 Neon branch values.
+      # Configure these repository secrets (names only, never commit values):
+      # STEP17_BETTER_AUTH_SECRET, STEP17_DATABASE_URL, STEP17_CONNECTOR_DATABASE_URL,
+      # STEP17_ENTERPRISE_DATABASE_URL, STEP17_ENTERPRISE_CONNECTOR_DATABASE_URL,
+      # STEP17_MIGRATE_SECRET, STEP17_CONFIRMATION_SECRET
+      - name: Tests (includes the cross-tenant isolation suite)
+        run: npx vitest run
+        env:
+          BETTER_AUTH_SECRET: ${{ secrets.STEP17_BETTER_AUTH_SECRET }}
+          DATABASE_URL: ${{ secrets.STEP17_DATABASE_URL }}
+          CONNECTOR_DATABASE_URL: ${{ secrets.STEP17_CONNECTOR_DATABASE_URL }}
+          ENTERPRISE_DATABASE_URL: ${{ secrets.STEP17_ENTERPRISE_DATABASE_URL }}
+          ENTERPRISE_CONNECTOR_DATABASE_URL: ${{ secrets.STEP17_ENTERPRISE_CONNECTOR_DATABASE_URL }}
+          MIGRATE_SECRET: ${{ secrets.STEP17_MIGRATE_SECRET }}
+          CONFIRMATION_SECRET: ${{ secrets.STEP17_CONFIRMATION_SECRET }}
+
+  # Step 18: the same suite on the Step 18 branch, then a gated deploy pipeline.
+  step-18:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: step-18-deploy-and-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: step-18-deploy-and-test/package-lock.json
+      - name: Install
+        run: npm ci
+      - name: Build and typecheck
+        run: npm run build
+      # Same secret names as Step 17, prefixed STEP18_ in this repository.
+      - name: Tests (includes the cross-tenant isolation suite)
+        run: npx vitest run
+        env:
+          BETTER_AUTH_SECRET: ${{ secrets.STEP18_BETTER_AUTH_SECRET }}
+          DATABASE_URL: ${{ secrets.STEP18_DATABASE_URL }}
+          CONNECTOR_DATABASE_URL: ${{ secrets.STEP18_CONNECTOR_DATABASE_URL }}
+          ENTERPRISE_DATABASE_URL: ${{ secrets.STEP18_ENTERPRISE_DATABASE_URL }}
+          ENTERPRISE_CONNECTOR_DATABASE_URL: ${{ secrets.STEP18_ENTERPRISE_CONNECTOR_DATABASE_URL }}
+          MIGRATE_SECRET: ${{ secrets.STEP18_MIGRATE_SECRET }}
+          CONFIRMATION_SECRET: ${{ secrets.STEP18_CONFIRMATION_SECRET }}
+
+  deploy-staging:
+    needs: [step-18]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: staging
+    defaults:
+      run:
+        working-directory: step-18-deploy-and-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - name: Deploy staging
+        run: npm run deploy:staging
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+  eval-gate:
+    needs: [deploy-staging]
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: step-18-deploy-and-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      # Runs only when the owner configured the paid API key; the pass rate must
+      # stay at or above the baseline recorded in evals/README.md.
+      - name: Eval gate against staging
+        if: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+        run: npm run evals
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          EVAL_MCP_URL: ${{ vars.STAGING_MCP_URL }}
+          EVAL_MCP_TOKEN: ${{ secrets.STAGING_MCP_TOKEN }}
+
+  deploy-production:
+    needs: [eval-gate]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    # Manual approval: create this environment with required reviewers in GitHub.
+    environment: production
+    defaults:
+      run:
+        working-directory: step-18-deploy-and-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - name: Deploy production
+        run: npm run deploy:production
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
