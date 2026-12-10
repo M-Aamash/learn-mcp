@@ -1,0 +1,162 @@
+name = "learn-mcp-step-19"
+main = "src/index.ts"
+compatibility_date = "2026-12-03"
+workers_dev = true
+
+# ---------------------------------------------------------------------------
+# Dev (top-level) environment. Every environment is an isolated Worker with
+# its own KV, queues, Workflow and secrets; the business database is a Neon
+# branch per environment (no D1 in this architecture).
+# ---------------------------------------------------------------------------
+
+[[kv_namespaces]]
+binding = "CACHE"
+id = "c072c3a452434e408c3f55945492941d"
+
+[[durable_objects.bindings]]
+name = "USER_STATE"
+class_name = "UserState"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["UserState"]
+
+[[workflows]]
+name = "learn-mcp-step-19-sales-report"
+binding = "SALES_REPORT_WORKFLOW"
+class_name = "SalesReportWorkflow"
+
+[[queues.producers]]
+binding = "ORDER_IMPORTS"
+queue = "order-imports-19"
+
+[[queues.consumers]]
+queue = "order-imports-19"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 3
+dead_letter_queue = "order-imports-19-dlq"
+
+[[queues.producers]]
+binding = "EVENTS_QUEUE"
+queue = "events-19"
+
+[[queues.consumers]]
+queue = "events-19"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 3
+dead_letter_queue = "events-19-dlq"
+
+[ai]
+binding = "AI"
+
+[vars]
+RETRIEVAL_THRESHOLD = "0.5"
+
+# ---------------------------------------------------------------------------
+# Staging
+# ---------------------------------------------------------------------------
+
+[env.staging]
+name = "learn-mcp-step-19-staging"
+workers_dev = true
+
+[[env.staging.kv_namespaces]]
+binding = "CACHE"
+id = "c448366ac199446c9f8408d28670a81a"
+
+[[env.staging.durable_objects.bindings]]
+name = "USER_STATE"
+class_name = "UserState"
+
+[[env.staging.migrations]]
+tag = "v1"
+new_sqlite_classes = ["UserState"]
+
+[[env.staging.workflows]]
+name = "learn-mcp-step-19-sales-report-staging"
+binding = "SALES_REPORT_WORKFLOW"
+class_name = "SalesReportWorkflow"
+
+[[env.staging.queues.producers]]
+binding = "ORDER_IMPORTS"
+queue = "order-imports-19-staging"
+
+[[env.staging.queues.consumers]]
+queue = "order-imports-19-staging"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 3
+dead_letter_queue = "order-imports-19-staging-dlq"
+
+[[env.staging.queues.producers]]
+binding = "EVENTS_QUEUE"
+queue = "events-19-staging"
+
+[[env.staging.queues.consumers]]
+queue = "events-19-staging"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 3
+dead_letter_queue = "events-19-staging-dlq"
+
+[env.staging.ai]
+binding = "AI"
+
+[env.staging.vars]
+RETRIEVAL_THRESHOLD = "0.5"
+
+# ---------------------------------------------------------------------------
+# Production. A custom domain can be added later with `routes` once the owner
+# supplies a domain on Cloudflare; it is not required for the Worker to run.
+# ---------------------------------------------------------------------------
+
+[env.production]
+name = "learn-mcp-step-19-production"
+workers_dev = true
+
+[[env.production.kv_namespaces]]
+binding = "CACHE"
+id = "942334282aa549f49cfa9a56b2ee292a"
+
+[[env.production.durable_objects.bindings]]
+name = "USER_STATE"
+class_name = "UserState"
+
+[[env.production.migrations]]
+tag = "v1"
+new_sqlite_classes = ["UserState"]
+
+[[env.production.workflows]]
+name = "learn-mcp-step-19-sales-report-production"
+binding = "SALES_REPORT_WORKFLOW"
+class_name = "SalesReportWorkflow"
+
+[[env.production.queues.producers]]
+binding = "ORDER_IMPORTS"
+queue = "order-imports-19-production"
+
+[[env.production.queues.consumers]]
+queue = "order-imports-19-production"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 3
+dead_letter_queue = "order-imports-19-production-dlq"
+
+[[env.production.queues.producers]]
+binding = "EVENTS_QUEUE"
+queue = "events-19-production"
+
+[[env.production.queues.consumers]]
+queue = "events-19-production"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 3
+dead_letter_queue = "events-19-production-dlq"
+
+[env.production.ai]
+binding = "AI"
+
+[env.production.vars]
+RETRIEVAL_THRESHOLD = "0.5"
