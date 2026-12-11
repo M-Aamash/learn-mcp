@@ -1,0 +1,10 @@
+.neon
+node_modules/
+.env.local
+
+# Generated widget bundles
+src/widgets/generated.ts
+.tmp-widgets/
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
