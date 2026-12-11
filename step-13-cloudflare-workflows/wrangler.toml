@@ -1,0 +1,52 @@
+﻿name = "learn-mcp-step-13"
+main = "src/index.ts"
+compatibility_date = "2026-12-03"
+workers_dev = true
+
+# D1 stores auth data only (Better Auth). Business data lives in Neon.
+# TODO(provisioning approval required): replace the placeholder IDs below with Step 13's own
+# resources. Never reuse Step 12's D1/KV/queues/Workflow.
+[[d1_databases]]
+binding = "DB"
+database_name = "learn-mcp-step-13-auth"
+database_id = "dc611ce1-9439-4530-940d-8e5ae34df132"
+
+# Direct Neon connection via secrets (@neondatabase/serverless). Hyperdrive is at the
+# account limit; no other step's Hyperdrive is reused.
+
+[[kv_namespaces]]
+binding = "CACHE"
+id = "daa15480785a4621b6dba43466a6a145"
+
+[[durable_objects.bindings]]
+name = "USER_STATE"
+class_name = "UserState"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["UserState"]
+
+# Step 13: durable year-end report jobs. The Workflow is defined in the same Worker
+# that serves /mcp, and the tools start and inspect its instances.
+[[workflows]]
+name = "learn-mcp-step-13-sales-report"
+binding = "SALES_REPORT_WORKFLOW"
+class_name = "SalesReportWorkflow"
+
+# Step 12's queue feature is inherited. These queues are Step 13's own.
+[[queues.producers]]
+binding = "ORDER_IMPORTS"
+queue = "order-imports-13"
+
+[[queues.consumers]]
+queue = "order-imports-13"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 3
+dead_letter_queue = "order-imports-13-dlq"
+
+[ai]
+binding = "AI"
+
+[vars]
+RETRIEVAL_THRESHOLD = "0.5"
