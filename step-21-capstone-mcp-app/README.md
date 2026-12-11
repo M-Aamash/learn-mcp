@@ -1,6 +1,6 @@
 # Step 21: Capstone: A Complete MCP App for a Real Client
 
-Build one complete, client-ready MCP app with the simplest design that meets a client's needs. Every capstone has the same core: a multi-tenant remote MCP server on Cloudflare Workers with sign-in, business data in Neon with row-level security, screens chosen from intent, security, tests, production deploys and a price. On top of that core, you add only the extras the client actually needs (company SSO, a dedicated database for an enterprise customer, search by meaning, skills, Durable Objects, Queues, Workflows, Tasks, Events, self-serve billing, a directory listing and more), and you justify each one. The capstone grades your judgment, not how many technologies you use. This time you don't extend the sales server. You start Stockroom's next product from a brief (or a product for a client of your own), which is the job you'll do as an FDE or a founder, and the result is your portfolio piece.
+Build one complete, client-ready MCP app with the simplest design that meets a client's needs. Every capstone has the same core: a multi-tenant remote MCP server on Cloudflare Workers with sign-in, business data in Neon with row-level security, screens chosen from intent, security, tests, production deploys and a price. On top of that core, you add only the extras the client actually needs (company SSO, a dedicated database for an enterprise customer, search by meaning, skills, Durable Objects, Queues, Workflows, Tasks, Events, self-serve billing, a directory listing and more), and you justify each one. The capstone grades your judgment, not how many technologies you use. This time you don't extend the sales server. You start Stockroom's next product from a brief (or a product for a client of your own), which is the job you'll do as an FDE or a founder, and the result is your portfolio piece. This step's build adds Stockroom Inventory: an inventory and purchasing domain (products' stock, stock movements, suppliers and purchase orders) with tenant row-level security, nine inventory tools, three product tools (create, update, delete), an InventoryView widget, and a server-rendered web surface (`/` landing page and `/app` workspace) on the Step 20 base.
 
 > 🏬 **Stockroom's ask:** Stockroom's sales assistant is selling, and its customers now want inventory and purchasing too. This time Stockroom hands you a brief instead of prompts. (You may bring a client of your own instead.)
 
@@ -33,7 +33,7 @@ Every earlier step taught one technology on the same sales server, with the prom
 ## Why this technology in an MCP server: The right ones, together
 
 - **What it is.** The capstone combines the bootcamp's core technologies with the extras a real client needs. The requirements table below marks each feature as core or extra, and maps it to the technology and step that teaches it.
-- **Why an MCP server uses it.** Each technology solves a different problem for an MCP server: Workers make it reachable, resources and prompts give users data and starting points, OAuth says who is calling, Neon holds the business data, pgvector searches it by meaning, KV caches it, MCP Apps shows it, skills teach the model the job, Durable Objects keep exact per-user state, Queues and Workflows run long work, Tasks and Events give that work a standard face, security hardening, tests and environments keep it safe and reliable, and billing and directory listing make it a product.
+- **Why an MCP server uses it.** Each technology solves a different problem for an MCP server: Workers make it reachable, resources and prompts give users data and starting points, OAuth says who is calling, Neon holds the business data, pgvector searches it by meaning, KV caches it, MCP Apps shows it, skills teach the model the job, Durable Objects keep exact per-user state, Queues and Workflows run long work, Tasks and Events give that work a standard face, security hardening, tests and environments keep it safe and reliable, billing and directory listing make it a product, and the Worker's HTTP routes serve the server-rendered web surface (`/` landing and `/app` workspace) next to the `/mcp` endpoint.
 - **What it solves.** A real client's problem, end to end, in the AI apps they already use.
 - **Alternatives.** Use the simplest piece that meets each requirement, and say why in NOTES.md. An extra you add without a client need costs points, because clients pay for a product they can run, not for a tour of the bootcamp. A client on another cloud may need other hosting or databases, but the MCP design (tools, auth, widgets, skills, tasks and events) carries over unchanged.
 
@@ -54,7 +54,7 @@ Every earlier step taught one technology on the same sales server, with the prom
 
 | Requirement | Core or extra | Stockroom feature | Technology (step) |
 | --- | --- | --- | --- |
-| Remote server, good tools | Core | Tools for products, stock levels, suppliers and purchase orders, with annotations and recoverable errors | Workers, tool design (1, 2) |
+| Remote server, good tools | Core | Tools for products (create, update, delete), stock levels, suppliers and purchase orders, with annotations and recoverable errors | Workers, tool design (1, 2) |
 | Reference data and starter prompts | Extra | Supplier terms and the product catalog as resources, and prompts such as "weekly stock check" | Resources and prompts (3) |
 | Sign-in, many companies | Core | Each company has its own staff, roles (staff, manager) and data | Better Auth + D1, organization plugin (4), per-company row-level security (6) |
 | Company sign-in (SSO) | Extra | A company's staff sign in with the company's own identity provider, for a client whose customers ask for it | Better Auth SSO plugin (4) |
@@ -76,6 +76,17 @@ Every earlier step taught one technology on the same sales server, with the prom
 | A price | Core | A monthly price with the Cloudflare and Neon costs behind it, in CLIENT.md and NOTES.md | Billing and distribution (20) |
 | Self-serve plans and billing | Extra | Plans per company with usage limits checked on every call, and Stripe test-mode checkout, for a product sold to many companies (a bespoke build for one client is usually invoiced instead) | Billing and distribution (20) |
 | Directory listing | Extra | A directory submission pack, for a product that customers should find in Claude's and ChatGPT's directories | Billing and distribution (20) |
+
+**What the build adds (Stockroom Inventory on the Step 20 base):**
+
+- A new Neon schema (`db/migrations/016_inventory.sql`) for products' stock, stock movements, suppliers and purchase orders and lines, with tenant row-level security forced on every new table.
+- Nine inventory tools: `list_inventory`, `list_low_stock`, `get_inventory_kpis`, `get_purchase_order`, `list_suppliers`, `adjust_stock`, `create_purchase_order`, `approve_purchase_order` and `receive_purchase_order`, backed by the pure helpers in `src/inventory.ts` (stock status, suggested order quantity, purchase order total and state transitions).
+- Three product tools: `create_product`, `update_product` and `delete_product` (validated against the schema: product ID and name must be unique per company, the category must exist, and a product referenced by order items or stock cannot be deleted).
+- The `InventoryView` widget (`ui://widgets/inventory-view.html`) linked from the inventory, low-stock and purchase-order tools; KPI cards use the existing `kpi-card.html`.
+- A server-rendered web surface inside the Worker: `/` landing page (hero, CTAs, features, pricing, FAQ) and `/app` workspace (session-protected; top bar, sidebar, and views for dashboard, analytics, sales, customer orders, products, stock levels, stock movements, low stock, suppliers, purchase orders, reorder, MCP tools, team, billing and settings), with dashboard actions for stock adjustment, adding a supplier and adding a product.
+- Tests: 265 tests across 25 files (inventory helpers/tools, product CRUD tools and the web surface tests included), and `npm run build` passes.
+
+Known limits: the web surface is server-rendered HTML served by the Worker (no separate frontend framework); deploy, client screenshots, the defence video and the submission are yours to do in your fork. The web views have no client-side search or filter; search by meaning is available through the MCP tools (`find_products`, `search_sales_policy`).
 
 ## Key concepts
 
@@ -130,7 +141,7 @@ Remove the sales-specific code, keeping the auth, Workers, widget build and test
 **4. Build the data model and core tools.**
 
 ```text
-Create the Neon schema and seed data for two sample companies, then build the core tools for products, stock, suppliers and purchase orders. If we chose search by meaning, make supplier terms and the catalog searchable with pgvector, citing or abstaining, with a retrieval question set. Add tests that one company can never see another's data.
+Create the Neon schema and seed data for two sample companies, then build the core tools for products (including create, update and delete), stock, suppliers and purchase orders. If we chose search by meaning, make supplier terms and the catalog searchable with pgvector, citing or abstaining, with a retrieval question set. Add tests that one company can never see another's data.
 ```
 
 **5. Build the screens.**

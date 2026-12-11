@@ -1,0 +1,22 @@
+[
+  { "id": "d01", "prompt": "How are we doing this year?", "expected_tool": "get_kpi_summary", "expected_widget": "KPICard" },
+  { "id": "d02", "prompt": "Give me a quick overview of the business.", "expected_tool": "get_kpi_summary", "expected_widget": "KPICard" },
+  { "id": "d03", "prompt": "What is our revenue this year?", "expected_tool": "get_kpi_summary", "expected_widget": "KPICard" },
+  { "id": "d04", "prompt": "Give me a full sales report.", "expected_tool": "get_sales_report_view", "expected_widget": "ReportView" },
+  { "id": "d05", "prompt": "Show a breakdown of sales by product and customer.", "expected_tool": "get_sales_report_view", "expected_widget": "ReportView" },
+  { "id": "d06", "prompt": "Report for March 2026 please.", "expected_tool": "get_sales_report_view", "expected_widget": "ReportView" },
+  { "id": "d07", "prompt": "How did sales trend by month?", "expected_tool": "get_sales_summary", "expected_widget": "SalesChart" },
+  { "id": "d08", "prompt": "Which products sell best?", "expected_tool": "get_sales_summary", "expected_widget": "SalesChart" },
+  { "id": "d09", "prompt": "Show me my latest orders.", "expected_tool": "list_orders", "expected_widget": "OrdersTable" },
+  { "id": "d10", "prompt": "List orders for customer C-100.", "expected_tool": "list_orders", "expected_widget": "OrdersTable" },
+  { "id": "d11", "prompt": "I need to enter a new order.", "expected_tool": "open_order_form", "expected_widget": "OrderForm" },
+  { "id": "d12", "prompt": "Open the order form.", "expected_tool": "open_order_form", "expected_widget": "OrderForm" },
+  { "id": "d13", "prompt": "Start a year-end report for 2026.", "expected_tool": "start_sales_report", "expected_widget": null },
+  { "id": "d14", "prompt": "Is my report done yet?", "expected_tool": "get_report_status", "expected_widget": "TaskStatus" },
+  { "id": "d15", "prompt": "What happened in the business recently?", "expected_tool": "list_recent_events", "expected_widget": null },
+  { "id": "d16", "prompt": "Subscribe me to new order events.", "expected_tool": "subscribe_events", "expected_widget": null },
+  { "id": "d17", "prompt": "Import these orders from CSV.", "expected_tool": "bulk_import_orders", "expected_widget": null },
+  { "id": "d18", "prompt": "How is my import doing?", "expected_tool": "get_import_status", "expected_widget": null },
+  { "id": "d19", "prompt": "Add 2 units of P-1 to my draft.", "expected_tool": "add_to_draft", "expected_widget": null },
+  { "id": "d20", "prompt": "What are our company settings?", "expected_tool": "get_company_settings", "expected_widget": null }
+]

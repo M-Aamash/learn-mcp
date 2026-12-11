@@ -1,0 +1,13 @@
+﻿[
+  { "intent": "Quick company health check", "prompt": "How are we doing this year?", "tools": ["get_kpi_summary"], "widgets": ["KPICard"], "skill": "monthly-sales-review" },
+  { "intent": "Full sales report", "prompt": "Give me a full sales report.", "tools": ["get_sales_report_view"], "widgets": ["ReportView"], "skill": "monthly-sales-review" },
+  { "intent": "Revenue trend", "prompt": "How did sales trend by month?", "tools": ["get_sales_summary"], "widgets": ["SalesChart"], "skill": "monthly-sales-review" },
+  { "intent": "Recent orders", "prompt": "Show my latest orders.", "tools": ["list_orders"], "widgets": ["OrdersTable"], "skill": null },
+  { "intent": "Order entry", "prompt": "I need to enter a new order.", "tools": ["open_order_form"], "widgets": ["OrderForm"], "skill": null },
+  { "intent": "Year-end report job", "prompt": "Build the year-end report and tell me when it is ready.", "tools": ["start_sales_report", "get_report_status"], "widgets": ["TaskStatus"], "skill": "monthly-sales-review" },
+  { "intent": "Recent business events", "prompt": "What happened in the business recently?", "tools": ["list_recent_events"], "widgets": [], "skill": null },
+  { "intent": "Bulk import", "prompt": "Import these orders from a CSV.", "tools": ["bulk_import_orders", "get_import_status"], "widgets": [], "skill": null },
+  { "intent": "Draft order flow", "prompt": "Start a draft order and show it to me.", "tools": ["add_to_draft", "view_draft"], "widgets": [], "skill": null },
+  { "intent": "Company playbook", "prompt": "What are our company settings and playbook?", "tools": ["get_company_settings"], "widgets": [], "skill": "company-playbook" }
+]
+
