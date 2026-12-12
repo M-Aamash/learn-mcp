@@ -51,7 +51,7 @@ Extras left out (each one line): SSO (no client asked yet), enterprise dedicated
 2. Configure secrets (names only): `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `DATABASE_URL`, `CONNECTOR_DATABASE_URL`, `ENTERPRISE_DATABASE_URL`, `ENTERPRISE_CONNECTOR_DATABASE_URL`, `MIGRATE_SECRET`, `CONFIRMATION_SECRET`.
 3. Apply the migrations to the client's Neon branch (`node scripts/db-migrate.mjs`).
 4. Deploy (`npm run deploy`), then `POST /migrate` once with the migrate secret.
-5. Create the client company through sign-in; seed suppliers, products and stock.
+5. Create the client company through sign-in; seed suppliers, products and stock with `node scripts/seed-my-org.mjs <org-id>` (it copies the demo sales data and adds demo suppliers, stock, stock movements and one pending purchase order).
 
 ## Known limits and fallbacks
 - Tasks and Events extensions are not supported by every client: the fallback tools (`get_report_status`, `list_recent_events`) still work.

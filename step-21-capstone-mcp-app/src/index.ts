@@ -3339,51 +3339,85 @@ const protectedMcp = requireMcpAuth(
   { resource: mcpResource, requiredScopes: ["mcp:read"] },
 );
 
+const AUTH_CSS = `
+:root{--bg:#f6f7f9;--card:#fff;--fg:#111827;--muted:#6b7280;--line:#e5e7eb;--accent:#2563eb;--ok:#16a34a;--bad:#dc2626;--radius:12px}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:linear-gradient(180deg,#fff,var(--bg));color:var(--fg);font-size:14px;line-height:1.5;padding:24px}
+.auth{width:100%;max-width:400px;background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:28px;box-shadow:0 8px 24px rgba(16,24,40,.06)}
+.brand{font-weight:800;font-size:15px;letter-spacing:-.02em;margin-bottom:18px}
+.brand span{color:var(--accent)}
+h1{font-size:22px;margin:0 0 6px;letter-spacing:-.02em}
+.sub{color:var(--muted);margin:0 0 20px;font-size:13px}
+#tabs{display:flex;gap:4px;background:#f3f4f6;border-radius:9px;padding:4px;margin-bottom:18px}
+#tabs button{flex:1;padding:8px 10px;border:0;border-radius:7px;background:transparent;color:var(--muted);font:inherit;font-weight:600;cursor:pointer}
+#tabs button.active{background:#fff;color:var(--fg);box-shadow:0 1px 2px rgba(16,24,40,.08)}
+label{display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:10px}
+input{display:block;width:100%;margin-top:4px;padding:9px 11px;border:1px solid var(--line);border-radius:8px;font:inherit;background:#fff}
+input:focus{outline:2px solid #bfdbfe;border-color:var(--accent)}
+button[type=submit],button.btn{padding:9px 14px;border:0;border-radius:8px;background:var(--accent);color:#fff;font:inherit;font-weight:600;cursor:pointer;width:100%;margin-top:4px}
+button.ghost{background:#fff;color:var(--fg);border:1px solid var(--line)}
+#status{min-height:18px;margin:12px 0 0;font-size:13px;color:var(--bad)}
+.foot{margin-top:18px;font-size:12px;color:var(--muted);text-align:center}
+.foot a{color:var(--accent);text-decoration:none}
+.actions{display:flex;gap:8px}
+`;
+
 function htmlPage(title: string, body: string): Response {
   return new Response(
-    `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head><body>${body}</body></html>`,
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><style>${AUTH_CSS}</style></head><body>${body}</body></html>`,
     { headers: { "content-type": "text/html; charset=utf-8" } },
   );
 }
 
 function signInPage(): Response {
   return htmlPage(
-    "Sign in",
-    `<h1>Stockroom Sales</h1>
+    "Sign in - Stockroom Inventory",
+    `<div class="auth">
+   <div class="brand">Stockroom <span>Inventory</span></div>
+   <h1>Welcome</h1>
+   <p class="sub">Sign in to your workspace or create a new account.</p>
    <div id="tabs">
-     <button id="tab-signin" class="active">Sign in</button>
-     <button id="tab-signup">Create account</button>
+     <button id="tab-signin" class="active" type="button">Sign in</button>
+     <button id="tab-signup" type="button">Create account</button>
    </div>
    <form id="signin">
-     <label>Email <input name="email" type="email" required></label><br>
-     <label>Password <input name="password" type="password" required></label><br>
+     <label>Email <input name="email" type="email" required autocomplete="email"></label>
+     <label>Password <input name="password" type="password" required autocomplete="current-password"></label>
      <button type="submit">Sign in</button>
    </form>
    <form id="signup" style="display:none">
-     <label>Name <input name="name" type="text" required></label><br>
-     <label>Email <input name="email" type="email" required></label><br>
-     <label>Password <input name="password" type="password" required minlength="8"></label><br>
+     <label>Name <input name="name" type="text" required autocomplete="name"></label>
+     <label>Email <input name="email" type="email" required autocomplete="email"></label>
+     <label>Password <input name="password" type="password" required minlength="8" autocomplete="new-password"></label>
      <button type="submit">Create account</button>
    </form>
    <p id="status"></p>
+   <div class="foot"><a href="/">&#8592; Back to home</a></div>
+</div>
    <script type="module">
      import { createAuthClient } from "https://esm.sh/better-auth@1.7.29/client";
      const client = createAuthClient();
      const params = new URLSearchParams(location.search);
      const callbackURL = params.has("response_type")
        ? "/api/auth/oauth2/authorize" + location.search
-       : (params.get("callbackURL") || "/");
+       : (params.get("callbackURL") || "/app");
      const signinForm = document.getElementById("signin");
      const signupForm = document.getElementById("signup");
      const status = document.getElementById("status");
-     document.getElementById("tab-signin").addEventListener("click", () => {
+     const tabSignin = document.getElementById("tab-signin");
+     const tabSignup = document.getElementById("tab-signup");
+     tabSignin.addEventListener("click", () => {
        signinForm.style.display = "block";
        signupForm.style.display = "none";
+       tabSignin.classList.add("active");
+       tabSignup.classList.remove("active");
        status.textContent = "";
      });
-     document.getElementById("tab-signup").addEventListener("click", () => {
+     tabSignup.addEventListener("click", () => {
        signinForm.style.display = "none";
        signupForm.style.display = "block";
+       tabSignup.classList.add("active");
+       tabSignin.classList.remove("active");
        status.textContent = "";
      });
      signinForm.addEventListener("submit", async (event) => {
@@ -3421,12 +3455,17 @@ function signInPage(): Response {
 
 function consentPage(): Response {
   return htmlPage(
-    "Consent",
-    `<h1>Authorize this MCP client</h1>
-   <p>This client is asking to access your Stockroom sales data.</p>
-   <button id="approve">Approve</button>
-   <button id="deny">Deny</button>
+    "Authorize - Stockroom Inventory",
+    `<div class="auth">
+   <div class="brand">Stockroom <span>Inventory</span></div>
+   <h1>Authorize this MCP client</h1>
+   <p class="sub">This client is asking to access your Stockroom sales data.</p>
+   <div class="actions">
+     <button id="approve" class="btn">Approve</button>
+     <button id="deny" class="btn ghost">Deny</button>
+   </div>
    <p id="status"></p>
+</div>
    <script type="module">
      import { createAuthClient } from "https://esm.sh/better-auth@1.7.29/client";
      import { oauthProviderClient } from "https://esm.sh/@better-auth/oauth-provider@1.7.29/client";
